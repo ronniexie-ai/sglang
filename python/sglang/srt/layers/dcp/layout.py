@@ -15,6 +15,8 @@
 """Pure index math for decode context parallel (DCP): per-rank lengths and
 the owner-rule local-index filter."""
 
+import os
+
 import torch
 
 from sglang.srt.runtime_context import get_parallel
@@ -66,6 +68,23 @@ def localize_dcp_indices(
         return indices
     if interleave_size < 1:
         raise ValueError(f"interleave_size must be positive, got {interleave_size}")
+
+    # Stateless, opt-in integer fusion. Unsupported layouts/dtypes retain
+    # the original torch implementation and its behavior.
+    if (
+        os.environ.get("SGLANG_EXPERIMENTAL_DCP_LOCALIZE_FUSED", "0") == "1"
+        and indices.is_cuda
+        and indices.dtype in (torch.int32, torch.int64)
+        and indices.ndim in (1, 2)
+        and dcp_size > 1
+        and 0 <= dcp_rank < dcp_size
+        and max(dcp_size, interleave_size) <= 2**31 - 1
+    ):
+        from sglang.kernels.ops.attention.dcp_kernels import localize_dcp_indices_fused
+
+        return localize_dcp_indices_fused(
+            indices, dcp_size, dcp_rank, interleave_size
+        )
 
     interleave_block = torch.div(indices, interleave_size, rounding_mode="floor")
     is_local = (indices >= 0) & (interleave_block % dcp_size == dcp_rank)
