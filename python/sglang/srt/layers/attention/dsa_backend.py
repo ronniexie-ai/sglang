@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
+    dequantize_k_cache,
     dequantize_k_cache_paged_dsa,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
@@ -109,6 +110,43 @@ from sglang.srt.utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
+
+
+class _DcpExtendPoolReplicaPlan:
+    """Per-step plan for the V2 pool-replica DCP extend KV gather.
+
+    Instead of materializing a position-major bf16 KV buffer (V1), every rank
+    all-gathers its RAW pool-format KV rows (fp8: 656 B/token) into a
+    rank-major "replica" of the sharded pool, and ``dcp_kv_indices`` is
+    rewritten to point at replica rows.  The fp8 replica then flows through
+    ``gather_dequant_requant_fp8_paged_dsa`` -- the same consumer path as plain
+    TP8 -- so the V1 per-layer work (dequant, cat, per-request re-org copies,
+    fresh-KV writes into the buffer) disappears and ring traffic drops 1.76x
+    (1152 B bf16 -> 656 B fp8 per token).
+
+    Layout: with all prefix lens N-aligned, each request occupies
+    ``padded_len = L/N + ceil(E/N)`` slots on EVERY rank; slot j of rank r
+    holds the pool row for request position p = j*N + r (pad slots -> row 0,
+    never referenced).  ``padded_total`` is therefore identical on all ranks,
+    as ``all_gather_into_tensor`` requires.
+    """
+
+    __slots__ = ("padded_ids", "kv_indices", "replica", "padded_total")
+
+    def __init__(self, padded_ids, kv_indices, padded_total):
+        # [padded_total] int64 physical pool rows of THIS rank, per request
+        # [prefix slots (L/N) | extend slots ceil(E/N), pads = row 0].
+        self.padded_ids = padded_ids
+        # [seq_lens_sum] int32 batch-flat position (per request
+        # [prefix | extend]) -> replica row
+        # (p % N) * padded_total + slot_cu[req] + p // N.
+        self.kv_indices = kv_indices
+        # Rows contributed by EACH rank; identical on all ranks.
+        self.padded_total = padded_total
+        # [dcp_size * padded_total, 1, dim] pool-format replica; allocated on
+        # the first layer's fill (needs a pool buffer as shape/dtype exemplar).
+        self.replica = None
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -1332,11 +1370,27 @@ class DeepseekSparseAttnBackend(
             )
             forward_batch.using_mha_one_shot_fp8_dequant = mha_dequantize_needed
 
+            # SGLANG_DCP_DSA_EXTEND_KV_GATHER reads prefix KV through the DCP
+            # replicated buffer (dcp_kv_indices), never through this table, and
+            # under DCP the table holds widened virtual slots rather than
+            # physical pool rows, so both the build and the capacity assertion
+            # below are meaningless here.  Skipping it also avoids a host-side
+            # cat over seq_lens_sum indices plus a device sync on every step.
+            dcp_kv_gather_extend = (
+                self.dcp_size > 1
+                and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER.get()
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+            )
+
             # page_table_1_flattened is only used when prefix sharing is enabled:
             has_prefix_sharing = any(forward_batch.extend_prefix_lens_cpu)
-            if has_prefix_sharing and (
-                topk_transform_method == TopkTransformMethod.RAGGED
-                or mha_dequantize_needed
+            if (
+                has_prefix_sharing
+                and not dcp_kv_gather_extend
+                and (
+                    topk_transform_method == TopkTransformMethod.RAGGED
+                    or mha_dequantize_needed
+                )
             ):
                 page_table_1_flattened = torch.cat(
                     [
@@ -1374,6 +1428,25 @@ class DeepseekSparseAttnBackend(
                 topk_indices_offset = torch.repeat_interleave(
                     cu_seqlens_k[:-1],
                     extend_seq_lens,
+                )
+
+            # SGLANG_DCP_DSA_EXTEND_KV_GATHER: build the replicated-KV plan this
+            # batch (and all 78 layers) will consume.  Fail fast on a prefill
+            # backend that cannot take a gathered KV buffer, instead of silently
+            # running the localized + LSE-merge path with no merge.
+            if self.dcp_size > 1 and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER.get():
+                if use_kpool or self.dsa_prefill_impl not in (
+                    "flashmla_sparse_q8",
+                    "flashmla_sparse",
+                ):
+                    raise RuntimeError(
+                        "SGLANG_DCP_DSA_EXTEND_KV_GATHER requires "
+                        "--dsa-prefill-backend flashmla_sparse_q8 (or "
+                        "flashmla_sparse) and index_kpool == 1; got "
+                        f"{self.dsa_prefill_impl} with kpool={self.dsa_index_kpool}."
+                    )
+                forward_batch.attn_dcp_metadata = (
+                    self._build_dcp_extend_attn_metadata(forward_batch)
                 )
         else:
             assert False, f"Unsupported {forward_batch.forward_mode = }"
@@ -2193,6 +2266,356 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _dcp_extend_kv_gather_enabled(self, forward_batch: ForwardBatch) -> bool:
+        """SGLANG_DCP_DSA_EXTEND_KV_GATHER applies to this extend batch.
+
+        Restricted to plain EXTEND: ``ForwardMode.is_extend()`` also covers
+        TARGET_VERIFY (the speculative verify step, which keeps the localized +
+        LSE-merge path) and MIXED (which this mode cannot plan for).
+        """
+        mode = forward_batch.forward_mode
+        if not (
+            self.dcp_size > 1
+            and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER.get()
+            and mode.is_extend()
+            and not mode.is_target_verify()
+            and getattr(forward_batch, "attn_dcp_metadata", None) is not None
+        ):
+            return False
+        if mode != ForwardMode.EXTEND:
+            raise RuntimeError(
+                "SGLANG_DCP_DSA_EXTEND_KV_GATHER supports plain EXTEND only; "
+                f"got forward_mode={mode}."
+            )
+        return True
+
+    def _build_dcp_extend_attn_metadata(self, forward_batch: ForwardBatch):
+        """Per-step DCP metadata for the KV-gather extend path.
+
+        Same plan the eager runner builds for the non-DSA MLA DCP path
+        (``prepare_decode_context_parallel_metadata``): a per-request gathered
+        prefix KV buffer plus ``dcp_kv_indices``, the position -> buffer-row map
+        (prefix rows request-major from 0, extend rows request-major from
+        ``extend_prefix_lens_sum``).  The buffer is bf16
+        ``[tokens, 1, kv_lora_rank + qk_rope_head_dim]`` because the DSA sparse
+        prefill kernel consumes MLA KV in bf16; the fp8 DSA pool row is 656 B
+        (nope fp8 + per-group scales + rope bf16) and cannot be fed to it.
+
+        With SGLANG_DCP_DSA_EXTEND_KV_GATHER_V2 on top, a pool-replica plan is
+        attached afterwards which replaces ``dcp_kv_indices`` (and, on the
+        first layer's fill, ``dcp_kv_buffer``) with the raw-pool replica --
+        see ``_build_dcp_extend_pool_replica_plan``.
+        """
+        from sglang.kernels.ops.attention.kv_indices import (
+            create_chunked_prefix_cache_kv_indices,
+        )
+        from sglang.srt.layers.dcp.planner import (
+            prepare_decode_context_parallel_metadata,
+        )
+
+        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        dcp_meta = prepare_decode_context_parallel_metadata(
+            seq_lens=forward_batch.seq_lens,
+            extend_prefix_lens=forward_batch.extend_prefix_lens,
+            extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
+            extend_seq_lens=forward_batch.extend_seq_lens,
+            req_pool_indices=forward_batch.req_pool_indices,
+            req_to_token=self.req_to_token_pool.req_to_token,
+            seq_lens_sum=forward_batch.seq_lens_sum,
+            kv_buffer_shape=torch.Size((forward_batch.seq_lens_sum, 1, head_dim)),
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_device=self.device,
+            create_chunked_prefix_cache_kv_indices_fn=(
+                create_chunked_prefix_cache_kv_indices
+            ),
+        )
+        if envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER_V2.get():
+            plan = self._build_dcp_extend_pool_replica_plan(forward_batch, dcp_meta)
+            dcp_meta.pool_replica_plan = plan
+            if plan is not None:
+                # Point the kernel's row map at the pool-format replica.  The
+                # planner's bf16 position-major buffer stays unused;
+                # ``dcp_kv_buffer`` is swapped to the (lazily allocated)
+                # replica by the first layer's fill.
+                dcp_meta.dcp_kv_indices = plan.kv_indices
+        return dcp_meta
+
+    def _dcp_v2_unavailable(self, reason: str):
+        """Log a V2 fallback reason once and signal 'use the V1 path'."""
+        if not getattr(self, "_dcp_v2_fallback_warned", False):
+            self._dcp_v2_fallback_warned = True
+            logger.warning(
+                "SGLANG_DCP_DSA_EXTEND_KV_GATHER_V2 preconditions not met "
+                "(%s); falling back to the V1 gather path.",
+                reason,
+            )
+        return None
+
+    def _build_dcp_extend_pool_replica_plan(self, forward_batch, dcp_meta):
+        """Build the V2 pool-replica plan, or None to fall back to V1.
+
+        Relies on the DCP widened-pool layout: every request's prefix length is
+        N-aligned, and its fresh extend rows are already in the sharded pool
+        (``set_mla_kv_buffer`` runs the owner-filtered sharded scatter before
+        the gather branch) with out_cache_loc parity (L + t) % N.  Each rank
+        therefore owns exactly the request positions p ≡ rank (mod N), so one
+        index_select of its pool rows + one all-gather yields a rank-major
+        replica covering ALL positions of every request.
+
+        All ranks build this plan from the same replicated batch metadata, so
+        the shapes below are rank-invariant by construction (only the CONTENT
+        of ``padded_ids`` differs per rank).
+        """
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        parallel = get_parallel()
+        N = parallel.dcp_size
+
+        L_cpu = forward_batch.extend_prefix_lens_cpu
+        if torch.is_tensor(L_cpu):
+            L_cpu = L_cpu.tolist()
+        # Plain EXTEND already carries a CPU mirror populated with the device
+        # tensor in ForwardBatch.init_new. Avoid copying that tensor back here.
+        # Keep the original fallback for callers without a matching mirror.
+        E_cpu = forward_batch.extend_seq_lens_cpu
+        if E_cpu is None or len(E_cpu) != forward_batch.extend_seq_lens.numel():
+            E_cpu = forward_batch.extend_seq_lens.tolist()
+        elif torch.is_tensor(E_cpu):
+            E_cpu = E_cpu.tolist()
+        n = len(L_cpu)
+        if n == 0 or any(L % N for L in L_cpu):
+            return self._dcp_v2_unavailable("prefix lens not N-aligned")
+        prefix_sum = sum(L_cpu)
+        extend_sum = sum(E_cpu)
+        if extend_sum == 0:
+            return None
+        out_cache_loc = forward_batch.out_cache_loc
+        if out_cache_loc is None or out_cache_loc.numel() < extend_sum:
+            return self._dcp_v2_unavailable("out_cache_loc missing or short")
+
+        device = dcp_meta.dcp_local_prefix_kv_indices.device
+        L_t = torch.tensor(L_cpu, dtype=torch.int64, device=device)
+        E_t = torch.tensor(E_cpu, dtype=torch.int64, device=device)
+        extend_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        extend_cu[1:] = E_t.cumsum(0)
+        prefix_slot_total = prefix_sum // N
+        if dcp_meta.dcp_local_prefix_kv_indices.numel() != prefix_slot_total:
+            return self._dcp_v2_unavailable("local prefix ids length mismatch")
+
+        # Extend owner parity: the fresh pool row for request position
+        # p = L + t must live on rank p % N (the invariant the strided slice
+        # below and the replica row map both rely on).
+        req_of_ext = torch.repeat_interleave(
+            torch.arange(n, device=device), E_t, output_size=extend_sum
+        )
+        ext_ids = out_cache_loc[:extend_sum].long()
+        exp_owner = (
+            torch.arange(extend_sum, device=device)
+            + (L_t - extend_cu[:-1])[req_of_ext]
+        ) % N
+        if not bool((ext_ids % N == exp_owner).all().item()):
+            return self._dcp_v2_unavailable(
+                "extend out_cache_loc owner parity violated"
+            )
+
+        # Per-request slot geometry: [prefix slots L/N | extend slots ceil(E/N)].
+        ext_slots = (E_t + N - 1) // N
+        ext_slot_total = sum((E + N - 1) // N for E in E_cpu)
+        padded_total = prefix_slot_total + ext_slot_total
+        slot_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        slot_cu[1:] = (L_t // N + ext_slots).cumsum(0)
+
+        # padded_ids: this rank's physical pool rows in slot order
+        # (per request [prefix slots L/N | extend slots ceil(E/N)]).  Both
+        # parts arrive as per-request blocks without the other part in between
+        # (dcp_local_prefix_kv_indices is prefix-blocks-only; the extend slots
+        # below are built separately), so each is scattered to its per-request
+        # slot range.
+        padded_ids = torch.zeros(padded_total, dtype=torch.int64, device=device)
+        prefix_slot_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        prefix_slot_cu[1:] = (L_t // N).cumsum(0)
+        req_of_pre = torch.repeat_interleave(
+            torch.arange(n, device=device), L_t // N, output_size=prefix_slot_total
+        )
+        dst_pre = torch.arange(prefix_slot_total, device=device) + (
+            slot_cu[:-1] - prefix_slot_cu[:-1]
+        )[req_of_pre]
+        padded_ids[dst_pre] = dcp_meta.dcp_local_prefix_kv_indices.long()
+        # Extend part: per-request [E real ids | zeros to N], strided p ≡ rank,
+        # then translated to physical pool rows.
+        padE_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        padE_cu[1:] = (ext_slots * N).cumsum(0)
+        E_pad = torch.zeros(ext_slot_total * N, dtype=torch.int64, device=device)
+        dst = torch.arange(extend_sum, device=device) + (
+            padE_cu[:-1] - extend_cu[:-1]
+        )[req_of_ext]
+        E_pad[dst] = ext_ids
+        ext_local = get_attn_backend().kv_index_translator.translate_dcp_read_ids(
+            E_pad[parallel.dcp_rank::N]
+        )
+        if ext_local.numel() != ext_slot_total:
+            return self._dcp_v2_unavailable("translated extend ids length mismatch")
+        ext_slot_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        ext_slot_cu[1:] = ext_slots.cumsum(0)
+        req_of_ext_slot = torch.repeat_interleave(
+            torch.arange(n, device=device), ext_slots, output_size=ext_slot_total
+        )
+        dst2 = torch.arange(ext_slot_total, device=device) + (
+            slot_cu[:-1] + L_t // N - ext_slot_cu[:-1]
+        )[req_of_ext_slot]
+        padded_ids[dst2] = ext_local
+
+        # kv_indices: batch-flat position (per request [prefix | extend]) ->
+        # replica row (p % N) * padded_total + slot_cu[req] + p // N.
+        seq_lens = forward_batch.seq_lens.long()
+        seq_cu = torch.zeros(n + 1, dtype=torch.int64, device=device)
+        seq_cu[1:] = seq_lens.cumsum(0)
+        req_of_seq = torch.repeat_interleave(
+            torch.arange(n, device=device),
+            seq_lens,
+            output_size=forward_batch.seq_lens_sum,
+        )
+        p = (
+            torch.arange(forward_batch.seq_lens_sum, dtype=torch.int64, device=device)
+            - seq_cu[req_of_seq]
+        )
+        kv_indices = (
+            (p % N) * padded_total + slot_cu[req_of_seq] + p // N
+        ).to(torch.int32)
+
+        return _DcpExtendPoolReplicaPlan(padded_ids, kv_indices, padded_total)
+
+    def _fill_dcp_extend_kv_buffer_v2(self, layer, dcp_meta, plan) -> None:
+        """V2 fill: one index_select + one all-gather per layer, nothing else.
+
+        Fresh extend KV is read from the pool (written earlier this layer by
+        ``set_mla_kv_buffer``'s owner-filtered sharded scatter), so it takes
+        one extra fp8 quantize-dequant roundtrip -- exactly the numerics of
+        plain TP8, where prefill kernels also read the fp8 pool.
+        """
+        kv_pool = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        if plan.replica is None:
+            # Release the planner's position-major bf16 buffer (seq_lens_sum
+            # rows x 1152 B, provisioned for V1 and unused here) BEFORE
+            # allocating the replica, so the two never coexist on the first
+            # layer's fill.  At 656 B/token the replica needs barely half of
+            # what it frees, so V2's per-step peak sits below V1's.
+            dcp_meta.dcp_kv_buffer = None
+            plan.replica = torch.empty(
+                (get_parallel().dcp_size * plan.padded_total, *kv_pool.shape[1:]),
+                dtype=kv_pool.dtype,
+                device=kv_pool.device,
+            )
+        dcp_meta.dcp_kv_buffer = plan.replica
+        raw = kv_pool.view(-1, kv_pool.shape[-1])
+        padded_raw = raw.index_select(0, plan.padded_ids).view(
+            plan.padded_total, *kv_pool.shape[1:]
+        )
+        parallel = get_parallel()
+        if padded_raw.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # pynccl has no fp8 dtype; the gather is a byte copy, so transport
+            # as uint8 views (same trick as _all_gather_dcp_kv_cache).
+            parallel.dcp_group.all_gather_into_tensor(
+                plan.replica.view(torch.uint8), padded_raw.view(torch.uint8)
+            )
+        else:
+            parallel.dcp_group.all_gather_into_tensor(plan.replica, padded_raw)
+
+    def _fill_dcp_extend_kv_buffer(
+        self, layer, forward_batch: ForwardBatch, dcp_meta, k_nope, k_rope,
+        save_kv_cache: bool = True,
+    ) -> None:
+        """Fill ``dcp_meta.dcp_kv_buffer`` for this layer's replicated extend KV.
+
+        V2 (pool-replica plan attached by ``_build_dcp_extend_attn_metadata``)
+        takes the fast path in ``_fill_dcp_extend_kv_buffer_v2`` and ignores
+        ``k_nope``/``k_rope`` entirely: the fresh rows are already in the
+        sharded pool.
+
+        V1 (no plan): rows [0, prefix_sum) hold each request's FULL cached prefix in position
+        order; rows [prefix_sum, ...) hold this chunk's freshly written KV in
+        request-major token order.  ``dcp_kv_indices`` is the position -> row map
+        for that layout, so the kernel sees the same index space it sees on TP8.
+
+        The prefix read goes through ``dequantize_k_cache_paged_dsa`` because
+        the DSA fp8 pool row is 656 packed bytes (nope fp8 + per-128-group
+        scales + rope bf16) and ``get_mla_kv_buffer`` would copy those bytes
+        verbatim instead of dequantizing them.
+        """
+        from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
+
+        plan = getattr(dcp_meta, "pool_replica_plan", None)
+        if plan is not None:
+            # V2 reads the fresh extend rows from the pool, so it is only
+            # correct when this chunk's KV was actually scattered there.
+            assert save_kv_cache, (
+                "SGLANG_DCP_DSA_EXTEND_KV_GATHER_V2 needs save_kv_cache=True "
+                "(fresh extend KV must be in the sharded pool)."
+            )
+            self._fill_dcp_extend_kv_buffer_v2(layer, dcp_meta, plan)
+            return
+
+        buf = dcp_meta.dcp_kv_buffer
+        nope_dim = self.kv_lora_rank
+        rope_dim = self.qk_rope_head_dim
+        prefix_sum = int(dcp_meta.dcp_extend_prefix_lens_sum)
+        if prefix_sum > 0:
+            kv_pool = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            local_ids = dcp_meta.dcp_local_prefix_kv_indices
+            prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
+            if not torch.is_tensor(prefix_lens_cpu):
+                prefix_lens_cpu = torch.tensor(prefix_lens_cpu, dtype=torch.int32)
+            if (
+                self.dsa_kv_cache_store_fp8
+                and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER_FP8.get()
+            ):
+                # Gather the packed fp8 row (656 B) instead of bf16 (1152 B):
+                # the row is [nope fp8 | per-128-group fp32 scales | rope bf16],
+                # all of it plain bytes, so the shard -> replicated all-gather is
+                # a pure copy whose result dequantizes with dequantize_k_cache.
+                # Sampled rows are per-token, so view(-1, dim_quant) is the same
+                # flattening dequantize_k_cache_paged_dsa assumes.
+                raw = kv_pool.view(-1, kv_pool.shape[-1])
+                rows = raw[local_ids]
+                gathered = all_gather_kv_cache_for_dcp(
+                    rows[:, :nope_dim].contiguous(),
+                    rows[:, nope_dim:].contiguous(),
+                    prefix_lens_cpu,
+                    prefix_starts_cpu=torch.zeros_like(prefix_lens_cpu),
+                )
+                buf[:prefix_sum].copy_(
+                    dequantize_k_cache(gathered.view(prefix_sum, 1, -1))
+                )
+            else:
+                if self.dsa_kv_cache_store_fp8:
+                    local_kv = dequantize_k_cache_paged_dsa(kv_pool, local_ids)
+                    local_a, local_b = (
+                        local_kv[..., :nope_dim],
+                        local_kv[..., nope_dim:],
+                    )
+                else:
+                    local_a, local_b = self.token_to_kv_pool.get_mla_kv_buffer(
+                        layer, local_ids
+                    )
+                buf[:prefix_sum].copy_(
+                    all_gather_kv_cache_for_dcp(
+                        local_a,
+                        local_b,
+                        prefix_lens_cpu,
+                        prefix_starts_cpu=torch.zeros_like(prefix_lens_cpu),
+                    )
+                )
+        # Attention TP may pad an extend batch to a group width; the buffer only
+        # tracks real tokens (same contract as all_gather_kv_cache_for_mla_extend).
+        extend_num_tokens = buf.shape[0] - prefix_sum
+        buf[prefix_sum:, :, :nope_dim] = k_nope[:extend_num_tokens].view(
+            extend_num_tokens, 1, nope_dim
+        )
+        if rope_dim > 0:
+            buf[prefix_sum:, :, nope_dim:] = k_rope[:extend_num_tokens].view(
+                extend_num_tokens, 1, rope_dim
+            )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2321,6 +2744,9 @@ class DeepseekSparseAttnBackend(
                 "--dllm-algorithm; --enable-mixed-chunk is rejected at launch)."
             )
 
+        # Preserve the producer tensor identity before any padding/transform.
+        # Debug reference from a full indexer is reused by subsequent shared layers.
+        q8_source_topk_indices = topk_indices
         if self.use_fused_topk:
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
@@ -2422,6 +2848,33 @@ class DeepseekSparseAttnBackend(
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
                 if dsa_impl == "flashmla_sparse_q8":
+                    if self._dcp_extend_kv_gather_enabled(forward_batch):
+                        # DCP KV-gather extend: every rank holds the full MLA KV
+                        # in ``dcp_kv_buffer`` and ``dcp_kv_indices`` maps the
+                        # top-k position space onto its rows, so the plain
+                        # (non-localized, non-LSE-merge) kernel runs as on TP8.
+                        dcp_meta = forward_batch.attn_dcp_metadata
+                        assert k is not None, "DCP KV-gather extend needs k"
+                        self._fill_dcp_extend_kv_buffer(
+                            layer, forward_batch, dcp_meta, k, k_rope,
+                            save_kv_cache=save_kv_cache,
+                        )
+                        return self._forward_flashmla_sparse_q8kv8(
+                            q_nope=q_nope,
+                            q_rope=q_rope,
+                            kv_bf16=None,
+                            paged_kv_cache=dcp_meta.dcp_kv_buffer,
+                            page_table_1_flattened=dcp_meta.dcp_kv_indices,
+                            page_table_1=page_table_1,
+                            sm_scale=layer.scaling,
+                            v_head_dim=layer.v_head_dim,
+                            layer_id=layer.layer_id,
+                            dcp_token_shard=(
+                                getattr(dcp_meta, "pool_replica_plan", None) is not None
+                            ),
+                            dcp_forward_batch=forward_batch,
+                            dcp_source_topk_indices=q8_source_topk_indices,
+                        )
                     if _has_prefix:
                         page_table_1_flattened = (
                             self.forward_metadata.page_table_1_flattened
@@ -3085,6 +3538,9 @@ class DeepseekSparseAttnBackend(
         layer_id: Optional[int] = None,
         kv_k: Optional[torch.Tensor] = None,
         kv_k_rope: Optional[torch.Tensor] = None,
+        dcp_token_shard: bool = False,
+        dcp_forward_batch: Optional[ForwardBatch] = None,
+        dcp_source_topk_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Native FP8 (q8 x kv8) sparse-prefill attention (SM90 JIT kernel).
 
@@ -3225,7 +3681,16 @@ class DeepseekSparseAttnBackend(
                 device=dev,
             )
             self._q8kv8_kv_buf = kv_buf
-        if paged_kv_cache is not None and self.dsa_kv_cache_store_fp8:
+        if (
+            paged_kv_cache is not None
+            and self.dsa_kv_cache_store_fp8
+            # A bf16 cache is never the 656 B/token packed fp8 pool.  Under V1
+            # of SGLANG_DCP_DSA_EXTEND_KV_GATHER it is the position-major bf16
+            # replicated-KV buffer (gather + store-cast branch below); under V2
+            # the replicated buffer is itself fp8 pool-format and correctly
+            # takes this branch, exactly like the plain-TP8 paged cache.
+            and paged_kv_cache.dtype != torch.bfloat16
+        ):
             kv_padded = gather_dequant_requant_fp8_paged_dsa(
                 paged_kv_cache,
                 page_table_1_flattened,
