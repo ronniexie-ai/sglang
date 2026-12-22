@@ -2004,6 +2004,7 @@ class Envs:
     # blocks contain only -1 pads, and -1 entries inside the consumed range
     # still take the in-kernel clamp+mask path.
     SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH = EnvBool(False)
+    SGLANG_ENABLE_DCP_Q_MULTIMEM = EnvBool(False)
     SGLANG_ENABLE_DCP_DECODE_COMPACTION = EnvBool(False)
     SGLANG_DCP_DECODE_COMPACTION_SHADOW = EnvBool(False)
     SGLANG_DCP_DECODE_COMPACTION_SHADOW_DIR = EnvStr("")

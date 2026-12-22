@@ -674,6 +674,13 @@ class DeepseekMLAForwardMixin:
                     q_nope_out, q_pe = all_gather_q_for_mla_decode(
                         q_nope_out=q_nope_out,
                         q_pe=q_pe,
+                        use_multimem=(
+                            getattr(self, "_c25_dcp_q_multimem", False)
+                            and (
+                                forward_batch.forward_mode.is_decode()
+                                or forward_batch.forward_mode.is_target_verify()
+                            )
+                        ),
                     )
             elif forward_batch.forward_mode.is_extend():
                 # for extend, gather kv
