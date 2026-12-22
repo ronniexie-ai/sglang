@@ -2004,6 +2004,10 @@ class Envs:
     # blocks contain only -1 pads, and -1 entries inside the consumed range
     # still take the in-kernel clamp+mask path.
     SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH = EnvBool(False)
+    SGLANG_ENABLE_DCP_DECODE_COMPACTION = EnvBool(False)
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW = EnvBool(False)
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW_DIR = EnvStr("")
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW_LAYERS = EnvStr("4,10,77")
     # Opt-in: run the born-fp8 q-prep (absorbed bmm + concat + fp8 cast,
     # ~173us/layer-call) on alt_stream underneath the DSA indexer — the two
     # chains fork independently from the q_a_layernorm output.  Requires

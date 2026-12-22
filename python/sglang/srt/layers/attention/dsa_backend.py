@@ -97,6 +97,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.dcp.layout import localize_dcp_indices
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.utils import (
     is_cuda,
@@ -113,6 +114,24 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
+
+
+def _should_return_dsa_dcp_lse_flashmla_kv(
+    *, forward_mode: ForwardMode, dcp_enabled: bool
+) -> bool:
+    """DCP LSE-merge phases for the ``flashmla_kv`` DSA impl (Hopper).
+
+    ``flashmla_kv`` treats every extend token as an independent decode row with
+    its own top-k slot set, so plain EXTEND joins decode and target-verify on
+    the owner-filtered, LSE-merged path. MIXED / draft-extend modes are not
+    supported for DSA+DCP. The draft worker keeps ``dcp_size == 1`` (see
+    ``__init__``), so it never localizes nor returns an LSE.
+    """
+    return dcp_enabled and (
+        forward_mode.is_decode()
+        or forward_mode.is_target_verify()
+        or forward_mode == ForwardMode.EXTEND
+    )
 
 
 def prepare_kv_for_attention(
@@ -570,6 +589,9 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        # Hopper DCP: FlashMLA's flash_mla_with_kvcache returns a
+        # natural-log LSE; the DCP merge reads this to pick its exp base.
+        self.dcp_lse_base_on_e: bool = self.dsa_decode_impl == "flashmla_kv"
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -783,6 +805,12 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+        self._c28_decode_compaction = None
+        if (envs.SGLANG_ENABLE_DCP_DECODE_COMPACTION.get()
+                or envs.SGLANG_DCP_DECODE_COMPACTION_SHADOW.get()):
+            from sglang.srt.layers.dcp.decode_compaction import initialize
+            self._c28_decode_compaction = initialize(self, model_runner)
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
@@ -1333,8 +1361,12 @@ class DeepseekSparseAttnBackend(
                     and forward_batch.seq_lens_sum > kv_cache_capacity
                 ):
                     max_idx = page_table_1_flattened.max().item()
-                    assert max_idx < kv_cache_capacity, (
+                    # Under DCP every row id is a widened virtual slot
+                    # dcp_size * physical_row + owner, so the per-rank physical
+                    # pool bound only applies after dividing the width out.
+                    assert max_idx // self.dcp_size < kv_cache_capacity, (
                         f"Invalid page table index: max={max_idx}, "
+                        f"dcp_size={self.dcp_size}, "
                         f"kv_cache_capacity={kv_cache_capacity}"
                     )
 
@@ -2486,7 +2518,19 @@ class DeepseekSparseAttnBackend(
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if self.dcp_size > 1:
+                # Hopper DCP: the target's MLA KV is owner-striped while the
+                # index-K cache stays replicated in the VIRTUAL loc space, so
+                # the fused top-k yields virtual slots on every rank. Filter
+                # them to this rank's rows before the sparse kernel reads the
+                # local physical pool. localize_dcp_indices returns a new
+                # tensor; the virtual table the next index_topk_freq - 1
+                # layers reuse stays intact.
+                page_table_1 = localize_dcp_indices(
+                    page_table_1, dcp_size=self.dcp_size, dcp_rank=self.dcp_rank
+                )
             return self._forward_flashmla_kv(
+                forward_batch=forward_batch,
                 q_all=q_all,
                 kv_cache=kv_cache,
                 sm_scale=layer.scaling,
@@ -2495,6 +2539,10 @@ class DeepseekSparseAttnBackend(
                 layer=layer,
                 metadata=metadata,
                 page_table_1=page_table_1,
+                return_lse=_should_return_dsa_dcp_lse_flashmla_kv(
+                    forward_mode=forward_batch.forward_mode,
+                    dcp_enabled=self.dcp_size > 1,
+                ),
             )
         elif dsa_impl == "fa3":
             return self._forward_fa3(
@@ -2662,7 +2710,19 @@ class DeepseekSparseAttnBackend(
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if self.dcp_size > 1:
+                # Hopper DCP: the target's MLA KV is owner-striped while the
+                # index-K cache stays replicated in the VIRTUAL loc space, so
+                # the fused top-k yields virtual slots on every rank. Filter
+                # them to this rank's rows before the sparse kernel reads the
+                # local physical pool. localize_dcp_indices returns a new
+                # tensor; the virtual table the next index_topk_freq - 1
+                # layers reuse stays intact.
+                page_table_1 = localize_dcp_indices(
+                    page_table_1, dcp_size=self.dcp_size, dcp_rank=self.dcp_rank
+                )
             return self._forward_flashmla_kv(
+                forward_batch=forward_batch,
                 q_all=q_all,
                 kv_cache=kv_cache,
                 sm_scale=layer.scaling,
@@ -2671,6 +2731,10 @@ class DeepseekSparseAttnBackend(
                 layer=layer,
                 metadata=metadata,
                 page_table_1=page_table_1,
+                return_lse=_should_return_dsa_dcp_lse_flashmla_kv(
+                    forward_mode=forward_batch.forward_mode,
+                    dcp_enabled=self.dcp_size > 1,
+                ),
             )
         elif dsa_impl == "tilelang":
             # Cat-skip (HIP-only): when caller passes q_rope=None on HIP, q_all
@@ -3315,6 +3379,8 @@ class DeepseekSparseAttnBackend(
         layer,
         metadata: DSAMetadata,
         page_table_1,
+        return_lse: bool = False,
+        forward_batch=None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.flash_mla_interface import (
             flash_mla_with_kvcache,
@@ -3348,26 +3414,45 @@ class DeepseekSparseAttnBackend(
             indices.shape[-1] == self.dsa_index_topk
         )  # requirement of FlashMLA decode kernel
 
-        o, _ = flash_mla_with_kvcache(
-            q=q_input,
-            k_cache=kv_cache,
-            cache_seqlens=cache_seqlens,
-            head_dim_v=v_head_dim,
-            tile_scheduler_metadata=metadata.flashmla_metadata.flashmla_metadata,
-            num_splits=metadata.flashmla_metadata.num_splits,
-            softmax_scale=sm_scale,
-            indices=indices,
-            # doc says it is not used, but if pass in None then error
-            block_table=torch.empty(
-                (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
-            ),
-            is_fp8_kvcache=True,
-            kv_format=self.flashmla_kv_format,
-        )
+        def native(selected_indices, selected_metadata, selected_splits):
+            return flash_mla_with_kvcache(
+                q=q_input,
+                k_cache=kv_cache,
+                cache_seqlens=cache_seqlens,
+                head_dim_v=v_head_dim,
+                tile_scheduler_metadata=selected_metadata,
+                num_splits=selected_splits,
+                softmax_scale=sm_scale,
+                indices=selected_indices,
+                # doc says it is not used, but if pass in None then error
+                block_table=torch.empty(
+                    (q_all.shape[0], 0), dtype=torch.int32, device=q_all.device
+                ),
+                is_fp8_kvcache=True,
+                kv_format=self.flashmla_kv_format,
+            )
+
+        c28 = self._c28_decode_compaction
+        if c28 is not None and forward_batch is not None:
+            o, lse = c28.run(
+                native, q_input, kv_cache, indices,
+                metadata.flashmla_metadata.flashmla_metadata,
+                metadata.flashmla_metadata.num_splits,
+                forward_batch, layer.layer_id, metadata, sm_scale,
+            )
+        else:
+            o, lse = native(
+                indices, metadata.flashmla_metadata.flashmla_metadata,
+                metadata.flashmla_metadata.num_splits,
+            )
 
         if target_q_heads != num_q_heads:
             o = o[:, :, :num_q_heads, :]
 
+        if return_lse:
+            # [rows, heads, 1] -> [rows, heads]: the layout
+            # dcp_a2a_lse_reduce / cp_lse_ag_out_rs_mla expect.
+            return o, lse[:, :num_q_heads, 0]
         return o
 
     def _forward_standard_mha(

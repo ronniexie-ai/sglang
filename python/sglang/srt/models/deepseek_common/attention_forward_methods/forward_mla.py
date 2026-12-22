@@ -89,6 +89,12 @@ def _select_local_dcp_heads_for_autotune(
 
 
 def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:
+    # The DSA backend publishes its LSE base per decode impl
+    # (``dcp_lse_base_on_e``; FlashMLA kernels are natural-log). Fall back to
+    # the backend-name table for the dense MLA backends.
+    published = getattr(get_attn_backend(), "dcp_lse_base_on_e", None)
+    if published is not None:
+        return bool(published)
     return attention_backend in {"flashmla", "cutedsl_mla", "aiter"}
 
 
