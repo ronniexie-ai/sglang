@@ -49,6 +49,7 @@ class SchedulerInternalStateController:
         for contribute in (
             self._add_topology,
             self._add_memory_usage,
+            self._add_allocator_stats,
             self._add_disaggregation,
             self._add_elastic_ep,
             self._add_speculative,
@@ -87,6 +88,30 @@ class SchedulerInternalStateController:
                 None if draft_worker is None else draft_worker.graph_memory_usage
             ),
         )
+
+    def _add_allocator_stats(self, state: Dict[str, Any]) -> None:
+        """Read allocator counters on demand without synchronizing or resetting."""
+        import torch
+
+        # Do not create a CUDA context on non-CUDA or not-yet-initialized workers.
+        if not torch.cuda.is_initialized():
+            return
+        stats = torch.cuda.memory_stats()
+        keys = (
+            "num_alloc_retries",
+            "num_ooms",
+            "allocated_bytes.all.current",
+            "allocated_bytes.all.peak",
+            "reserved_bytes.all.current",
+            "reserved_bytes.all.peak",
+            "inactive_split_bytes.all.current",
+            "inactive_split_bytes.all.peak",
+        )
+        state["memory_usage"]["allocator"] = {
+            "backend": torch.cuda.memory.get_allocator_backend(),
+            "device": torch.cuda.current_device(),
+            **{key: int(stats[key]) for key in keys if key in stats},
+        }
 
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph
