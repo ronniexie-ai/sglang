@@ -13,12 +13,6 @@ set -euo pipefail
 MODEL_PATH="${MODEL_PATH:-/mnt/nvme0/models/GLM-5.3}"
 DRAFT_MODEL_PATH="${DRAFT_MODEL_PATH:-/mnt/nvme0/models/GLM-5.3-DFlash2}"
 
-# Tuned MoE configs shipped in the C84 image. Elsewhere, leave the variable
-# unset so the configs in this repository are used.
-if [ -d /root/moe_tuned_cfg/configs ]; then
-  export SGLANG_MOE_CONFIG_DIR=/root/moe_tuned_cfg
-fi
-
 export SGLANG_ENABLE_DSA_Q8_FP8_RETILE_PREFILL=1
 export SGLANG_ENABLE_DCP_Q_MULTIMEM=1
 export SGLANG_ENABLE_DSA_Q8_FP16_HEAD8_PREFILL=1
