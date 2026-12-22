@@ -449,35 +449,50 @@ def _dcp_pack_a2a_send_kernel(
     dst_lse_stride_B,
     dst_lse_stride_H,
     H_PER_RANK: tl.constexpr,
+    HEADS_PER_CHUNK: tl.constexpr,
+    HEAD_CHUNKS: tl.constexpr,
     WORDS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    WORDS_PAD: tl.constexpr,
 ):
-    """Scatter one (batch, head) partial into its peer's send slot."""
+    """Scatter one batch row's partials to every peer from a single program.
+
+    The per-(batch, head) grid launched B*H programs that each moved one 1 KB
+    row; on K3 TP8/DCP8 that is 24k tiny programs and measures ~14 us per layer
+    independent of the row width (D=512 and D=128 cost the same), i.e. it is
+    occupancy/launch bound, not bandwidth bound. One program per (batch, peer)
+    moves the peer's whole H_PER_RANK x WORDS block (~5.5 us at D=512).
+    """
     b = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1).to(tl.int64)
-    peer = h // H_PER_RANK
-    h_local = h % H_PER_RANK
+    peer = tl.program_id(1).to(tl.int64)
+    ww = tl.arange(0, WORDS_PAD)
+    wmask = ww < WORDS
+    lane = tl.arange(0, HEADS_PER_CHUNK)
 
-    src = out_ptr + b * out_stride_B + h * out_stride_H
-    dst = (
-        dst_o_ptr
-        + peer * dst_o_stride_N
-        + b * dst_o_stride_B
-        + h_local * dst_o_stride_H
-    )
+    for chunk in tl.static_range(HEAD_CHUNKS):
+        hh = chunk * HEADS_PER_CHUNK + lane
+        hmask = hh < H_PER_RANK
+        h = peer * H_PER_RANK + hh
+        mask = hmask[:, None] & wmask[None, :]
 
-    for start in tl.range(0, WORDS, BLOCK):
-        offs = start + tl.arange(0, BLOCK)
-        mask = offs < WORDS
-        tl.store(dst + offs, tl.load(src + offs, mask=mask), mask=mask)
+        src = out_ptr + b * out_stride_B + h[:, None] * out_stride_H + ww[None, :]
+        dst = (
+            dst_o_ptr
+            + peer * dst_o_stride_N
+            + b * dst_o_stride_B
+            + hh[:, None] * dst_o_stride_H
+            + ww[None, :]
+        )
+        tl.store(dst, tl.load(src, mask=mask), mask=mask)
 
-    tl.store(
-        dst_lse_ptr
-        + peer * dst_lse_stride_N
-        + b * dst_lse_stride_B
-        + h_local * dst_lse_stride_H,
-        tl.load(lse_ptr + b * lse_stride_B + h * lse_stride_H),
-    )
+        lv = tl.load(lse_ptr + b * lse_stride_B + h * lse_stride_H, mask=hmask)
+        tl.store(
+            dst_lse_ptr
+            + peer * dst_lse_stride_N
+            + b * dst_lse_stride_B
+            + hh * dst_lse_stride_H,
+            lv,
+            mask=hmask,
+        )
 
 
 def dcp_pack_a2a_send(
@@ -509,7 +524,12 @@ def dcp_pack_a2a_send(
     dst_o_words = dst_o.view(torch.float32)
     words = D // lpd
 
-    _dcp_pack_a2a_send_kernel[(B, H)](
+    # Cap one program's tile at 4096 words so large H_per_rank (fewer ranks)
+    # stays register-resident; H_per_rank<=16 (K3 TP8/DCP8) is a single chunk.
+    # Both factors are powers of two because tl.arange requires it.
+    words_pad = triton.next_power_of_2(words)
+    heads_per_chunk = min(triton.next_power_of_2(H_per_rank), max(1, 4096 // words_pad))
+    _dcp_pack_a2a_send_kernel[(B, N)](
         out_words,
         cp_attn_lse,
         dst_o_words,
@@ -525,8 +545,11 @@ def dcp_pack_a2a_send(
         dst_lse.stride(1),
         dst_lse.stride(2),
         H_PER_RANK=H_per_rank,
+        HEADS_PER_CHUNK=heads_per_chunk,
+        HEAD_CHUNKS=(H_per_rank + heads_per_chunk - 1) // heads_per_chunk,
         WORDS=words,
-        BLOCK=min(1024, triton.next_power_of_2(words)),
+        WORDS_PAD=words_pad,
+        num_warps=8,
     )
 
 
@@ -671,3 +694,65 @@ def dcp_lse_combine_triton(
         RETURN_LSE=return_lse,
     )
     return out, (out_lse if return_lse else None)
+
+
+@triton.jit
+def _localize_dcp_indices_kernel(
+    src_ptr, dst_ptr,
+    ROWS, COLS: tl.constexpr,
+    SRC_ROW_STRIDE: tl.constexpr, SRC_COL_STRIDE: tl.constexpr,
+    DST_ROW_STRIDE: tl.constexpr, DST_COL_STRIDE: tl.constexpr,
+    DCP_SIZE: tl.constexpr, DCP_RANK,
+    INTERLEAVE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < tl.cast(ROWS, tl.int64) * COLS
+    row = (offsets // COLS).to(tl.int64)
+    col = (offsets % COLS).to(tl.int64)
+    value = tl.load(src_ptr + row * SRC_ROW_STRIDE + col * SRC_COL_STRIDE,
+                    mask=mask, other=-1).to(tl.int64)
+    # Negative inputs always produce -1. Clamp before division so Triton's
+    # signed truncation and torch's floor division cannot disagree on them.
+    nonnegative = tl.maximum(value, 0)
+    interleave_block = nonnegative // INTERLEAVE
+    local = (value >= 0) & (interleave_block % DCP_SIZE == DCP_RANK)
+    physical = (interleave_block // DCP_SIZE) * INTERLEAVE + nonnegative % INTERLEAVE
+    result = tl.where(local, physical, -1)
+    tl.store(dst_ptr + row * DST_ROW_STRIDE + col * DST_COL_STRIDE, result, mask=mask)
+
+
+def localize_dcp_indices_fused(
+    indices: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+    interleave_size: int = 1,
+) -> torch.Tensor:
+    """Exact integer owner filter, reading current input on every invocation.
+
+    Supports 1D/2D int32/int64 CUDA tensors including sliced, transposed and
+    broadcast views. No cache or host inspection of tensor values. Graph
+    replay runs the same kernel again after the producer's graph operations.
+    """
+    assert indices.is_cuda and indices.dtype in (torch.int32, torch.int64)
+    assert indices.ndim in (1, 2)
+    assert dcp_size > 1 and 0 <= dcp_rank < dcp_size and interleave_size > 0
+    if indices.numel() == 0:
+        # TensorIterator's empty result uses contiguous strides, even for a
+        # sliced empty input whose preserved-format strides differ.
+        return torch.empty(indices.shape, dtype=indices.dtype, device=indices.device)
+    # TensorIterator normalizes strides on contiguous size-one views.
+    out = (torch.empty(indices.shape, dtype=indices.dtype, device=indices.device)
+           if indices.is_contiguous() else torch.empty_like(indices))
+    if indices.ndim == 1:
+        rows, cols = indices.shape[0], 1
+        src_row, src_col = indices.stride(0), 1
+        dst_row, dst_col = out.stride(0), 1
+    else:
+        rows, cols = indices.shape
+        src_row, src_col = indices.stride()
+        dst_row, dst_col = out.stride()
+    _localize_dcp_indices_kernel[(triton.cdiv(indices.numel(), 256),)](
+        indices, out, rows, cols, src_row, src_col, dst_row, dst_col,
+        dcp_size, dcp_rank, interleave_size, 256, num_warps=4,
+    )
+    return out

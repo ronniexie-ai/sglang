@@ -1572,6 +1572,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rocm=_is_hip,
         )
 
+        # Experimental query-row partition; projections/quantization/K store
+        # above remain replicated. The original path is the default fallback.
+        if _is_cuda:
+            from sglang.srt.layers.attention.dsa.dcp_indexer_row_shard import (
+                maybe_row_shard_topk,
+            )
+
+            # Include DeepGEMM's 256-fp32 column stride alignment in the budget.
+            row_bytes = ((k_offset + 255) // 256) * 256 * 4
+            shard_max_rows = (
+                max(1, min(q_offset, logits_budget_bytes // max(row_bytes, 1)))
+                if logits_budget_bytes > 0 else max(1, q_offset)
+            )
+            sharded = maybe_row_shard_topk(
+                self, forward_batch=forward_batch, layer_id=layer_id, q_fp8=q_fp8, weights=weights,
+                kv_fp8=kv_fp8, ks=ks, ke=ke, lengths=seq_lens_expanded,
+                token_to_batch_idx=token_to_batch_idx, metadata=metadata,
+                topk_result=topk_result, max_rows=shard_max_rows,
+                score_fn=resolve_fp8_mqa_logits_fn(),
+            )
+            if sharded is not None:
+                return sharded
+
         if not need_chunk:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
@@ -1704,6 +1727,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_indices_offset_override=topk_offset_chunk,
             )
             topk_result[start:end] = raw_topk_chunk
+            # Top-k and the output copy are queued on the current stream.
+            # Release the dead scores before allocating the next chunk so the
+            # CUDA allocator can reuse this block without two live matrices.
+            del logits_chunk
             start = end
 
         return topk_result

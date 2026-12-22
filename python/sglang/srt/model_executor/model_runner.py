@@ -1114,6 +1114,12 @@ class ModelRunner:
             dflash_target_layer_ids=self.spec_aux_config.dflash_target_layer_ids,
             is_dspark=self.spec_aux_config.is_dspark,
         )
+        # C25: dedicated transport state is allocated before any graph capture.
+        # Target module ownership excludes draft forwards even in decode mode.
+        if not self.is_draft_worker and envs.SGLANG_ENABLE_DCP_Q_MULTIMEM.get():
+            from sglang.srt.layers.dcp.q_multimem import initialize_dcp_q_multimem
+
+            initialize_dcp_q_multimem(self.model)
         # Resolve before building: backends read the pair off the runner while
         # they construct (the FlashInfer KV-access check).
         resolved = resolve_attention_backend_strs(model_runner=self)

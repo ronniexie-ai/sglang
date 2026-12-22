@@ -258,12 +258,19 @@ def all_gather_kv_cache_for_mha_extend(
 def all_gather_q_for_mla_decode(
     q_nope_out: torch.Tensor,
     q_pe: torch.Tensor,
+    use_multimem: bool = False,
 ):
     group = get_parallel().dcp_group
     with use_symmetric_memory(group):
         # transpose q_pe and q_nope_out from [B, H, L] to [H, B, L]
         combined = torch.cat([q_pe.transpose(0, 1), q_nope_out.transpose(0, 1)], dim=-1)
-    gathered = group.all_gather(combined, dim=0)
+    gathered = None
+    if use_multimem and q_pe.size(-1) == 64 and q_nope_out.size(-1) == 512:
+        from sglang.srt.layers.dcp.q_multimem import maybe_gather_dcp_q
+
+        gathered = maybe_gather_dcp_q(combined, group)
+    if gathered is None:
+        gathered = group.all_gather(combined, dim=0)
     d_pe = q_pe.size(-1)
     d_nope = q_nope_out.size(-1)
     q_pe, q_nope_out = gathered.split([d_pe, d_nope], dim=-1)

@@ -89,6 +89,12 @@ def _select_local_dcp_heads_for_autotune(
 
 
 def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:
+    # The DSA backend publishes its LSE base per decode impl
+    # (``dcp_lse_base_on_e``; FlashMLA kernels are natural-log). Fall back to
+    # the backend-name table for the dense MLA backends.
+    published = getattr(get_attn_backend(), "dcp_lse_base_on_e", None)
+    if published is not None:
+        return bool(published)
     return attention_backend in {"flashmla", "cutedsl_mla", "aiter"}
 
 
@@ -124,6 +130,18 @@ class DeepseekMLAForwardMixin:
         if self.dcp_size == 1:
             return False
         mode = forward_batch.forward_mode
+        # SGLANG_DCP_DSA_EXTEND_KV_GATHER: a plain DSA prefill extend replicates
+        # the full MLA KV per rank instead of all-gathering q + LSE-merging the
+        # per-rank partials, so it must run neither the decode-phase q gather nor
+        # the lse reduce below.  TARGET_VERIFY also reports is_extend(), but it is
+        # the speculative verify step and keeps the localized + LSE-merge path.
+        if (
+            self.use_dsa
+            and mode.is_extend()
+            and not mode.is_target_verify()
+            and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER.get()
+        ):
+            return False
         return (
             mode.is_decode()
             or mode.is_target_verify()
@@ -668,20 +686,33 @@ class DeepseekMLAForwardMixin:
                     q_nope_out, q_pe = all_gather_q_for_mla_decode(
                         q_nope_out=q_nope_out,
                         q_pe=q_pe,
+                        use_multimem=(
+                            getattr(self, "_c25_dcp_q_multimem", False)
+                            and (
+                                forward_batch.forward_mode.is_decode()
+                                or forward_batch.forward_mode.is_target_verify()
+                            )
+                        ),
                     )
             elif forward_batch.forward_mode.is_extend():
-                # for extend, gather kv
-                all_gather_kv_cache_for_mla_extend(
-                    get_token_to_kv_pool(),
-                    self.attn_mqa,
-                    forward_batch.extend_prefix_lens_cpu,
-                    forward_batch.attn_dcp_metadata.dcp_local_prefix_kv_indices,
-                    forward_batch.attn_dcp_metadata.dcp_extend_prefix_lens_sum,
-                    forward_batch.attn_dcp_metadata.dcp_kv_buffer,
-                    self.kv_lora_rank,
-                    k_nope,
-                    k_pe,
-                )
+                # DCP KV-gather extend: the DSA backend fills the replicated KV
+                # buffer itself, because its fp8-packed pool row (656 B/token)
+                # needs the DSA dequant read door, not get_mla_kv_buffer's raw
+                # byte copy.
+                if not (
+                    self.use_dsa and envs.SGLANG_DCP_DSA_EXTEND_KV_GATHER.get()
+                ):
+                    all_gather_kv_cache_for_mla_extend(
+                        get_token_to_kv_pool(),
+                        self.attn_mqa,
+                        forward_batch.extend_prefix_lens_cpu,
+                        forward_batch.attn_dcp_metadata.dcp_local_prefix_kv_indices,
+                        forward_batch.attn_dcp_metadata.dcp_extend_prefix_lens_sum,
+                        forward_batch.attn_dcp_metadata.dcp_kv_buffer,
+                        self.kv_lora_rank,
+                        k_nope,
+                        k_pe,
+                    )
             else:
                 logger.warning(
                     f"not supported forward_mode {forward_batch.forward_mode}"

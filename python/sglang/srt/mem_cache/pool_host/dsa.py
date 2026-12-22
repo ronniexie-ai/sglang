@@ -168,7 +168,12 @@ class DSAIndexerPoolHost(HostKVCache):
         storage_info = decl.storage_info
         device_pool = decl.device_pool
         self.device_pool = device_pool
-        self.page_size = anchor_host.page_size
+        # DCP: the index-K cache is REPLICATED across ranks over the widened
+        # virtual slot space (the allocator hands virtual locs to every rank
+        # and only the MLA KV rows are owner-striped), so this pool is sized
+        # in the anchor's *logical* geometry and keyed by virtual page, with
+        # no owner translation. With dcp_size == 1 logical == physical.
+        self.page_size = anchor_host.logical_page_size
         self.layout = anchor_host.layout
         self.pin_memory = pin_memory
         self.device = device
@@ -193,7 +198,9 @@ class DSAIndexerPoolHost(HostKVCache):
         self.layer_num = self.target_layer_num + len(self.mtp_draft_device_pools)
 
         self.indexer_dtype = storage_info.dtype
-        self.size = anchor_host.size
+        self.size = anchor_host.logical_size
+        # logical_size // logical_page_size == size // page_size, so the page
+        # count is the anchor's physical one even under DCP.
         self.page_num = anchor_host.page_num
 
         # uint8 storage, so element counts below are byte counts

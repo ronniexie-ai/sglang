@@ -2004,6 +2004,14 @@ class Envs:
     # blocks contain only -1 pads, and -1 entries inside the consumed range
     # still take the in-kernel clamp+mask path.
     SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH = EnvBool(False)
+    SGLANG_ENABLE_DSA_Q8_FP16_PREFILL = EnvBool(False)
+    SGLANG_ENABLE_DCP_Q_MULTIMEM = EnvBool(False)
+    SGLANG_ENABLE_DCP_DECODE_COMPACTION = EnvBool(False)
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW = EnvBool(False)
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW_DIR = EnvStr("")
+    SGLANG_DCP_DECODE_COMPACTION_SHADOW_LAYERS = EnvStr("4,10,77")
+    # C22: same guarded FP16 input path, transposed head8 WGMMA kernel.
+    SGLANG_ENABLE_DSA_Q8_FP16_HEAD8_PREFILL = EnvBool(False)
     # Opt-in: run the born-fp8 q-prep (absorbed bmm + concat + fp8 cast,
     # ~173us/layer-call) on alt_stream underneath the DSA indexer — the two
     # chains fork independently from the q_a_layernorm output.  Requires
@@ -2015,6 +2023,29 @@ class Envs:
     # directly into the persistent fp8 kv buffer and zero the pad band in one
     # Triton kernel (replaces bf16 _cat + copy_ cast + zero_ tail).
     SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION = EnvBool(False)
+    # DCP+DSA EXTEND: gather the FULL MLA KV into a per-step bf16 buffer and run
+    # the plain (non-LSE-merge) sparse prefill kernel on it, instead of
+    # all-gathering the full-head Q and merging per-rank partials with LSE.
+    # Moves O(tokens * heads) q traffic + an output a2a down to O(tokens) kv
+    # traffic.  Requires --dsa-prefill-backend flashmla_sparse_q8 (or
+    # flashmla_sparse); ignored when dcp_size == 1.
+    SGLANG_DCP_DSA_EXTEND_KV_GATHER = EnvBool(False)
+    # With the switch above: run the prefix-KV all-gather on the raw fp8 pool
+    # rows (656 B: nope fp8 + per-group scales + rope bf16) and dequantize the
+    # gathered buffer once, instead of dequantizing locally and gathering bf16
+    # (1152 B).  Cuts the ring traffic 1.76x; only valid for an fp8 DSA pool.
+    SGLANG_DCP_DSA_EXTEND_KV_GATHER_FP8 = EnvBool(False)
+    # V2 pool-replica gather (needs the switch above): all-gather the RAW
+    # pool-format rows (fp8: 656 B/token) into a rank-major replica of the
+    # sharded pool and rewrite dcp_kv_indices to point into it, so the fp8
+    # replica flows through gather_dequant_requant_fp8_paged_dsa exactly like
+    # plain TP8.  Removes the per-layer plan recompute, per-request re-org
+    # copies, and fresh-KV buffer writes of the V1 path, and cuts ring traffic
+    # 1.76x vs bf16.  Requires N-aligned prefix lens and extend out_cache_loc
+    # owner parity (checked per step; falls back to V1 if violated).  The FP8
+    # flag above is a V1-only knob and is ignored under V2 (raw transport is
+    # the only variant).
+    SGLANG_DCP_DSA_EXTEND_KV_GATHER_V2 = EnvBool(False)
     # Q8KV8 born-fp8 q-prep codegen: "auto" = per-K Triton dispatch (default);
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).

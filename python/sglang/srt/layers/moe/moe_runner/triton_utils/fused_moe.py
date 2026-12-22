@@ -807,9 +807,50 @@ def _fused_moe_kernel_sequence(
                     swiglu_limit=swiglu_limit_for_triton,
                 )
         elif _is_cuda or _is_hip or _is_xpu:
-            silu_and_mul(
-                intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
-            )
+            if (
+                _is_cuda
+                and use_fp8_w8a8
+                and block_shape is not None
+                and not row_filter
+                and a2_scale is None
+                and hooks is None
+                and __import__("os").environ.get("SGLANG_OPT_FUSE_ACT_QUANT", "0") == "1"
+            ):
+                # SGLANG_OPT_FUSE_ACT_QUANT: fuse silu_and_mul with the
+                # per-token-group fp8 quant that the down GEMM would otherwise
+                # run internally (one kernel launch and one fp8 write instead
+                # of two launches plus a bf16 round trip).  The fp8 output and
+                # scales feed the down GEMM through the same pre-quantized-A
+                # contract as the TMA pre-quant below.
+                import os as _os
+                assert _os.environ["SGLANG_OPT_FUSE_ACT_QUANT"] == "1"
+                _block_k = block_shape[1]
+                _n_act = N // 2
+                _fused_a2 = torch.empty(
+                    (total_tokens, _n_act),
+                    device=hidden_states.device,
+                    dtype=torch.float8_e4m3fn,
+                )
+                a2_scale = torch.empty(
+                    (total_tokens, (_n_act + _block_k - 1) // _block_k),
+                    device=hidden_states.device,
+                    dtype=torch.float32,
+                )
+                from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+                    silu_and_mul_contig_post_quant,
+                )
+
+                silu_and_mul_contig_post_quant(
+                    intermediate_cache1.view(-1, N),
+                    _fused_a2,
+                    a2_scale,
+                    quant_group_size=_block_k,
+                )
+                intermediate_cache2 = _fused_a2
+            else:
+                silu_and_mul(
+                    intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
+                )
         elif _is_musa:
             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
         else:
