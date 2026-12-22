@@ -770,6 +770,9 @@ class DeepseekSparseAttnBackend(
         # the gather kernel fuses that in.  Same single-stream reuse
         # argument as `_q8kv8_qpad_buf`.
         self._q8kv8_kv_buf: Optional[torch.Tensor] = None
+        self._q8kv8_fp16_prefill_enabled = (
+            envs.SGLANG_ENABLE_DSA_Q8_FP16_PREFILL.get()
+        )
         # Per-row valid-topk early-exit (SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH):
         # rows whose topk indices end in a -1 pad run skip whole topk blocks
         # in-kernel.
@@ -3720,6 +3723,35 @@ class DeepseekSparseAttnBackend(
             kv_padded[:num_kv_tokens].copy_(kv_bf16.view(num_kv_tokens, head_dim))
             kv_padded[num_kv_tokens:].zero_()
             kv_padded = kv_padded.view(-1, 1, head_dim)
+
+        if self._q8kv8_fp16_prefill_enabled:
+            from sglang.srt.layers.attention.dsa.q8_fp16_prefill import maybe_fp16_prefill
+            fp16_output = maybe_fp16_prefill(
+                self, q_fp8=q_fp8, kv=kv_padded, indices=page_table_1,
+                local_heads=num_heads, sm_scale=sm_scale,
+                identity_scale=identity_scale, vdim=v_head_dim,
+                forward_batch=dcp_forward_batch, dcp_v2=dcp_token_shard,
+            )
+            if fp16_output is not None:
+                return fp16_output
+
+        # Experimental plain-EXTEND DCP V2 head/token exchange. Validation
+        # compares against this rank's original unsharded-indexer attention.
+        if dcp_token_shard:
+            from sglang.srt.layers.attention.dsa.q8_token_shard import (
+                maybe_token_shard_attention,
+            )
+            sharded = maybe_token_shard_attention(
+                self, q_fp8=q_fp8, local_heads=num_heads, kv=kv_padded,
+                indices=page_table_1, sm_scale=sm_scale,
+                identity_scale=identity_scale, vdim=v_head_dim,
+                kernel=sparse_mla_q8kv8_prefill_fwd,
+                forward_batch=dcp_forward_batch,
+                source_topk_indices=dcp_source_topk_indices,
+                attention_layer_id=layer_id,
+            )
+            if sharded is not None:
+                return sharded
 
         # Per-row valid-topk count = last non-pad position + 1.  Bit-exact
         # vs topk_length=None: the skipped tail blocks contain only -1 pads
