@@ -57,6 +57,7 @@ from sglang.srt.utils import configure_logger, freeze_gc, kill_itself_when_paren
 from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
+from sglang.srt.utils.w16_numa_pin import apply_w16_detokenizer_cpu_pin
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.utils import (
     TypeBasedDispatcher,
@@ -556,6 +557,7 @@ def run_detokenizer_process(
 
     manager = None
     try:
+        apply_w16_detokenizer_cpu_pin(role="detokenizer")
         manager = detokenizer_manager_class(server_args, port_args)
         if get_serving().tokenizer_worker_num == 1:
             manager.event_loop()

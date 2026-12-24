@@ -40,6 +40,7 @@ import zmq.asyncio
 
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
     BaseBatchReq,
@@ -49,6 +50,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
+    EncoderRegistryUpdateReq,
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
@@ -65,9 +67,28 @@ from sglang.srt.managers.load_snapshot import (
     zmq_reader_owner,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.managers.w16_ingest_phase1 import (
+    W16_ROUTER_PASSTHROUGH_TAG,
+    can_use_w16d_router_passthrough,
+    deserialize_w16_ipc_payload,
+    format_w16_bounded_error,
+    format_w16_frame_preview,
+    get_w16_static_dp_rank_limit,
+    is_valid_w16_router_control_msg,
+    is_w16_reserved_tag_frame,
+    parse_w16_p_ingest_phase1_enabled,
+    should_log_w16_malformed,
+    validate_w16d_header_o1,
+)
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_disagg, get_observability
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_observability,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -75,6 +96,10 @@ from sglang.srt.utils import (
     kill_process_tree,
 )
 from sglang.srt.utils.network import get_zmq_socket
+from sglang.srt.utils.w16_numa_pin import (
+    apply_w16_detokenizer_cpu_pin,
+    apply_w16_tokenizer_cpu_pin,
+)
 from sglang.utils import get_exception_traceback
 
 if TYPE_CHECKING:
@@ -614,6 +639,20 @@ class MultiTokenizerRouter:
                 trace_modules=get_observability().trace_modules,
             )
         self.server_args = server_args
+        self._w16_ingest_phase1 = parse_w16_p_ingest_phase1_enabled()
+        parallel = get_parallel()
+        moe_cfg = get_exec().moe
+        self._w16_router_passthrough_enabled = can_use_w16d_router_passthrough(
+            enabled=self._w16_ingest_phase1,
+            num_dp_ranks=parallel.num_dp_ranks,
+            ep_join_mode=moe_cfg.ep_join_mode,
+        )
+        self._w16_routed_dp_rank_limit = get_w16_static_dp_rank_limit(
+            num_dp_ranks=parallel.num_dp_ranks,
+            ep_join_mode=moe_cfg.ep_join_mode,
+            elastic_ep_backend=getattr(moe_cfg, "elastic_ep_backend", None),
+        )
+        self._w16_malformed_drops = 0
         self.startup_time: Optional[Dict[str, Any]] = None
         context = zmq.asyncio.Context(3)
         self.recv_from_detokenizer = get_zmq_socket(
@@ -626,6 +665,11 @@ class MultiTokenizerRouter:
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )
         self._loop = asyncio.new_event_loop()
+        # Set before the routing coroutines or a registry callback can run; all
+        # worker sends happen on self._loop.
+        self.all_worker_ipcs: set[str] = set()
+        self.socket_mapping = SocketMapping()
+        self._init_encoder_registry()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._task = asyncio.run_coroutine_threadsafe(
@@ -649,10 +693,37 @@ class MultiTokenizerRouter:
 
         self.disaggregation_bootstrap_server = start_disagg_service()
 
-        # Worker IPC names for pause/continue broadcasting
-        self.all_worker_ipcs: set[str] = set()
-        # Shared socket mapping (both coroutines run on self._loop, so safe)
-        self.socket_mapping = SocketMapping()
+    def _init_encoder_registry(self) -> None:
+        # The workers cannot each bind the encoder bootstrap port: the router
+        # owns the registry and pushes versioned snapshots to every worker.
+        self.encoder_bootstrap_server = None
+        if get_disagg().language_only and dsv41_sm90_on("epd"):
+            from sglang.srt.disaggregation.encoder.receiver import (
+                EncoderBootstrapServer,
+            )
+
+            self.encoder_bootstrap_server = EncoderBootstrapServer(
+                host=get_serving().host,
+                port=get_disagg().encoder_bootstrap_port,
+                urls=list(get_disagg().encoder_urls),
+                on_change=self._on_encoder_registry_change,
+            )
+
+    def _on_encoder_registry_change(self, version: int, urls: List[str]) -> None:
+        # Runs on the bootstrap server's thread; the sockets belong to self._loop.
+        self._loop.call_soon_threadsafe(self._broadcast_encoder_registry, version, urls)
+
+    def _broadcast_encoder_registry(self, version: int, urls: List[str]) -> None:
+        update = EncoderRegistryUpdateReq(version=version, urls=urls)
+        for ipc_name in self.all_worker_ipcs:
+            self.socket_mapping.send_output(ipc_name, update)
+
+    def _send_encoder_registry(self, ipc_name: str) -> None:
+        if self.encoder_bootstrap_server is not None:
+            version, urls = self.encoder_bootstrap_server.snapshot()
+            self.socket_mapping.send_output(
+                ipc_name, EncoderRegistryUpdateReq(version=version, urls=urls)
+            )
 
     def set_startup_time(self, startup_time: Dict[str, Any]) -> None:
         self.startup_time = startup_time
@@ -674,10 +745,90 @@ class MultiTokenizerRouter:
         # Drain anything already queued before the fd was registered.
         self.load_snapshot_reader.poll()
 
+    _w16_ingest_phase1: bool = False
+    _w16_router_passthrough_enabled: bool = False
+    _w16_routed_dp_rank_limit: Optional[int] = None
+    _w16_malformed_drops: int = 0
+
     async def router_worker_obj(self):
         """Forward path: workers → scheduler, with pause/continue broadcast."""
         while True:
-            recv_obj = await async_sock_recv(self.receive_from_worker)
+            if self._w16_ingest_phase1:
+                frames = await self.receive_from_worker.recv_multipart(copy=False)
+                if len(frames) == 2:
+                    tag = frames[0].bytes if hasattr(frames[0], "bytes") else frames[0]
+                    if (
+                        self._w16_router_passthrough_enabled
+                        and tag == W16_ROUTER_PASSTHROUGH_TAG
+                        and validate_w16d_header_o1(frames[1])
+                    ):
+                        await self.send_to_scheduler.send(frames[1], copy=False)
+                        continue
+                    self._w16_malformed_drops += 1
+                    if should_log_w16_malformed(self._w16_malformed_drops):
+                        logger.warning(
+                            "MultiTokenizerRouter dropped invalid W16P 2-frame "
+                            "message (dropped=%d, passthrough=%s, tag=%r, "
+                            "payload_len=%d, payload_prefix=%r)",
+                            self._w16_malformed_drops,
+                            self._w16_router_passthrough_enabled,
+                            format_w16_frame_preview(tag),
+                            len(frames[1]),
+                            format_w16_frame_preview(frames[1]),
+                        )
+                    continue
+                if len(frames) != 1:
+                    self._w16_malformed_drops += 1
+                    if should_log_w16_malformed(self._w16_malformed_drops):
+                        logger.warning(
+                            "MultiTokenizerRouter dropped malformed multipart "
+                            "message (dropped=%d, num_frames=%d, first_prefix=%r)",
+                            self._w16_malformed_drops,
+                            len(frames),
+                            format_w16_frame_preview(frames[0]) if frames else b"",
+                        )
+                    continue
+                if is_w16_reserved_tag_frame(frames[0]):
+                    self._w16_malformed_drops += 1
+                    if should_log_w16_malformed(self._w16_malformed_drops):
+                        logger.warning(
+                            "MultiTokenizerRouter dropped bare reserved W16P "
+                            "1-frame message (dropped=%d, frame_len=%d, prefix=%r)",
+                            self._w16_malformed_drops,
+                            len(frames[0]),
+                            format_w16_frame_preview(frames[0]),
+                        )
+                    continue
+                try:
+                    recv_obj = deserialize_w16_ipc_payload(frames[0])
+                except zmq.ZMQError:
+                    raise
+                except Exception as exc:
+                    self._w16_malformed_drops += 1
+                    if should_log_w16_malformed(self._w16_malformed_drops):
+                        logger.warning(
+                            "MultiTokenizerRouter dropped undecodable 1-frame "
+                            "message (dropped=%d, frame_len=%d, prefix=%r, err=%s)",
+                            self._w16_malformed_drops,
+                            len(frames[0]),
+                            format_w16_frame_preview(frames[0]),
+                            format_w16_bounded_error(exc),
+                        )
+                    continue
+                if not is_valid_w16_router_control_msg(
+                    recv_obj, max_dp_ranks=self._w16_routed_dp_rank_limit
+                ):
+                    self._w16_malformed_drops += 1
+                    if should_log_w16_malformed(self._w16_malformed_drops):
+                        logger.warning(
+                            "MultiTokenizerRouter dropped malformed control "
+                            "message (dropped=%d, type=%s)",
+                            self._w16_malformed_drops,
+                            type(recv_obj).__name__[:64],
+                        )
+                    continue
+            else:
+                recv_obj = await async_sock_recv(self.receive_from_worker)
 
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
@@ -686,6 +837,9 @@ class MultiTokenizerRouter:
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
                     )
+                # A worker that joins after a registration, or restarts, gets
+                # the current snapshot, even an empty one.
+                self._send_encoder_registry(recv_obj.worker_ipc_name)
                 continue
 
             if isinstance(
@@ -824,6 +978,7 @@ def run_multi_detokenizer_router_process(
 
     router = None
     try:
+        apply_w16_detokenizer_cpu_pin(role="detokenizer_router")
         if enable_metrics:
             start_cpu_monitor_thread("detokenizer_router")
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
@@ -848,33 +1003,65 @@ class TokenizerWorker(TokenizerManager):
         import torch
 
         torch.set_num_threads(1)
-        super().__init__(
-            server_args,
-            port_args,
-            start_pd_bootstrap_service=False,
-        )
+        self._w16_cpu_pin_lease = apply_w16_tokenizer_cpu_pin(port_args)
+        try:
+            super().__init__(
+                server_args,
+                port_args,
+                start_pd_bootstrap_service=False,
+            )
 
-        self.worker_id = os.getpid()
-        self.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+            self.worker_id = os.getpid()
+            self.tokenizer_ipc_name = port_args.tokenizer_ipc_name
 
-        # For PD disaggregation
-        self.disaggregation_transfer_backend = TransferBackend(
-            get_disagg().disaggregation_transfer_backend
-        )
+            # For PD disaggregation
+            self.disaggregation_transfer_backend = TransferBackend(
+                get_disagg().disaggregation_transfer_backend
+            )
 
-        # Register this worker with the router for pause/continue broadcasting
-        reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
-        self._dispatch_to_scheduler(reg)
+            # Register this worker with the router for pause/continue broadcasting
+            reg = TokenizerWorkerRegistrationReq(
+                worker_ipc_name=self.tokenizer_ipc_name
+            )
+            self._dispatch_to_scheduler(reg)
 
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+            # Future for awaiting pause/continue broadcast confirmation
+            self._pause_continue_future: Optional[asyncio.Future] = None
+            self._encoder_registry_version = -1
 
-        # Register PauseContinueBroadcastReq in the result dispatcher so
-        # handle_loop routes it to _handle_pause_continue_broadcast
-        from sglang.utils import TypeBasedDispatcher
+            # Register PauseContinueBroadcastReq in the result dispatcher so
+            # handle_loop routes it to _handle_pause_continue_broadcast
+            from sglang.utils import TypeBasedDispatcher
 
-        self._result_dispatcher += TypeBasedDispatcher(
-            [(PauseContinueBroadcastReq, self._handle_pause_continue_broadcast)]
+            self._result_dispatcher += TypeBasedDispatcher(
+                [
+                    (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
+                    (EncoderRegistryUpdateReq, self._handle_encoder_registry_update),
+                ]
+            )
+
+            # Encoder discovery is a subscription: an idle worker applies the
+            # router's snapshots before its first request, which a lazily started
+            # receive loop would deliver only after that request's dispatch.
+            if self.encoder_registry_ready is not None:
+                self.auto_create_handle_loop()
+        except BaseException:
+            if self._w16_cpu_pin_lease is not None:
+                self._w16_cpu_pin_lease.release()
+                self._w16_cpu_pin_lease = None
+            raise
+
+    def _handle_encoder_registry_update(self, obj: EncoderRegistryUpdateReq):
+        if obj.version <= self._encoder_registry_version:
+            return
+        self._encoder_registry_version = obj.version
+        # In place: the MM receiver holds this same list.
+        self.encoder_urls[:] = obj.urls
+        self.encoder_registry_ready.set()
+        logger.info(
+            "Encoder registry synchronized: version=%s, encoders=%s",
+            obj.version,
+            obj.urls,
         )
 
     async def pause_generation(self, obj: PauseGenerationReqInput):

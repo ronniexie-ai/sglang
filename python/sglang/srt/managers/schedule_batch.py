@@ -57,6 +57,7 @@ import copy
 import dataclasses
 import hashlib
 import logging
+import os
 import re
 import sys
 import weakref
@@ -1705,6 +1706,14 @@ class Req(ReqDllmMixin):
           (output_ids reset to empty), or set_finish_with_abort (origin
           replaced by a 1-token stub).
         """
+        if (
+            envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get()
+            and not self.output_ids
+            and not self.is_dllm()
+            and self.session is None
+        ):
+            self.full_untruncated_fill_ids = self.origin_input_ids
+            return
         n_have_output = len(self.full_untruncated_fill_ids) - len(self.origin_input_ids)
         if (
             self.full_untruncated_fill_ids is not self.origin_input_ids
@@ -2878,7 +2887,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        if os.getenv("SGLANG_OPT_EXTEND_SKIP_HELD_PREFIX_COPY", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            input_ids = [
+                r.full_untruncated_fill_ids[r.prefix_len : r.extend_end] for r in reqs
+            ]
+        else:
+            input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]

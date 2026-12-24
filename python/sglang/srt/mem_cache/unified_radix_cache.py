@@ -23,6 +23,7 @@ import torch
 
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
@@ -64,7 +65,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PrefetchOperation,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixKey, _radix_o1_key_walk_enabled
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -120,6 +121,18 @@ from sglang.srt.runtime_context import (
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.poll_timer import PollTimer
+
+
+class _TokenLenProxy:
+    """O(1) length-only stand-in for ``full_untruncated_fill_ids[:up_to]``."""
+
+    __slots__ = ("_len",)
+
+    def __init__(self, length: int):
+        self._len = length
+
+    def __len__(self) -> int:
+        return self._len
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheAck
@@ -264,6 +277,17 @@ class UnifiedRadixCache(BasePrefixCache):
         # Components execute boundary actions through the tree core.
         for component in self.components.values():
             component.tree_core = self.tree_core
+        # DeepSeek-V4.1 SM90: under bounded replay, record which late-layer SWA rows
+        # each insert computed and reuse a cached tail that has that proof.
+        self.swa_replay_proof = (
+            self.decoder_swa_bounded_replay
+            and self.is_swa_enabled
+            and dsv41_sm90_on("runtime")
+            and isinstance(self.tree_core, UnifiedTreeCore)
+            # The replay writes the model's window; a draft that widens the
+            # retained window reads rows beyond it that nobody wrote.
+            and params.swa_retain_window == params.sliding_window_size
+        )
 
         if (
             page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
@@ -427,6 +451,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
+        # Lock-step consensus flag: False only after boot/reset or a consensus
+        # all_reduce confirming zero pending writes/loads across all ranks.
+        self._hicache_sync_needed: bool = False
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -623,7 +650,36 @@ class UnifiedRadixCache(BasePrefixCache):
         # Apply the walk's actions (e.g. a pending write-through relocation on
         # a split) before the finalizers, which can evict or raise.
         self._apply_cache_actions(result.cache_actions)
+        if self._checks_swa_replay_proof() and params.swa_replay_end is not None:
+            params, result = self._cap_unproven_swa_tail(params, result)
         return self._finalize_match_result(params, result)
+
+    def _checks_swa_replay_proof(self) -> bool:
+        # A linker loads SWA without the proof.
+        return self.swa_replay_proof and self.linker is None
+
+    def _cap_unproven_swa_tail(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> tuple[MatchPrefixParams, MatchResult]:
+        limit = self.components[ComponentType.SWA].bounded_replay_match_limit(
+            params, result
+        )
+        if limit is None:
+            return params, result
+        key = params.key
+        params = replace(
+            params,
+            key=RadixKey(
+                key.token_ids,
+                key.extra_key,
+                is_bigram=key.is_bigram,
+                limit=min(key._raw_len(), limit),
+                cache_salt=key.cache_salt,
+            ),
+        )
+        result = self.tree_core.match_prefix(params)
+        self._apply_cache_actions(result.cache_actions)
+        return params, result
 
     def _finalize_match_result(
         self, params: MatchPrefixParams, result: MatchResult
@@ -661,6 +717,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def insert(self, params: InsertParams) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
+        if (
+            self.cache_controller is not None
+            and self.cache_controller.write_policy != "write_back"
+        ):
+            self._hicache_sync_needed = True
         # Fail fast on re-entrancy without touching the in-flight walk.
         assert not self.tree_core.has_ongoing_insert(), "re-entrant insert"
         if self.buffer_pipeline is not None:
@@ -688,6 +749,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
+        self._hicache_sync_needed = True
         return self._evict(params)
 
     @rank_consensus(
@@ -713,6 +775,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
+        self._hicache_sync_needed = True
         if allocation_reclaim_satisfied is not None:
             return self._evict(
                 params, allocation_reclaim_satisfied=allocation_reclaim_satisfied
@@ -1161,13 +1224,73 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
 
+    def _can_use_fast_checkpoint(self, insert_params: InsertParams) -> bool:
+        if not envs.SGLANG_OPT_H200_P_RADIX_CHECKPOINT_FAST.get():
+            return False
+        if not isinstance(self.tree_core, UnifiedTreeCore):
+            return False
+        if self.is_mamba_enabled or any(
+            ct not in (ComponentType.FULL, ComponentType.SWA)
+            for ct in self.tree_components
+        ):
+            return False
+        if self.tree_core.is_eagle or insert_params.rotation_base is not None:
+            return False
+        if (
+            (self.tree_core.enable_hicache and not self.tree_core.is_write_back)
+            or self.tree_core.enable_external_cache_linker
+            or self.tree_core.enable_storage
+            or self.tree_core.kv_events.enabled
+            or self.buffer_pipeline is not None
+            or self.linker is not None
+        ):
+            return False
+        return True
+
+    def _lock_matches_anchor_swa(
+        self, req: Req, anchor_chain: Sequence[UnifiedTreeNode]
+    ) -> bool:
+        """True iff ``req.lock`` covers the exact same trailing SWA segment a
+        fresh ``self.lock(req.last_node)`` would acquire (no mid-flight leaf
+        split widened its SWA segment)."""
+        if not self.is_swa_enabled:
+            return True
+        swa_comp = self.tree_core.components_by_type.get(ComponentType.SWA)
+        if swa_comp is None:
+            return True
+        covered = 0
+        expected_uuid = None
+        for node in reversed(anchor_chain):
+            covered += len(node.key)
+            if covered >= swa_comp.sliding_window_size:
+                expected_uuid = node.component_data[ComponentType.SWA].metadata.get(
+                    "uuid"
+                )
+                break
+        return expected_uuid == req.lock.receipt.get_lock_uuid(ComponentType.SWA)
+
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
-        token_ids = req.full_untruncated_fill_ids[:up_to]
+        fast_checkpoint = envs.SGLANG_OPT_H200_P_RADIX_CHECKPOINT_FAST.get()
+        o1_key_walk = _radix_o1_key_walk_enabled()
+        use_o1_key_view = o1_key_walk or (
+            fast_checkpoint
+            and isinstance(self.tree_core, UnifiedTreeCore)
+            and not self.tree_core.is_eagle
+            and not self.is_mamba_enabled
+        )
+        if use_o1_key_view:
+            # Zero-copy length proxy: preserves len(token_ids) for downstream checks
+            # (including SWA01 sub-chunk replay checks) without duplicating up_to int64s.
+            token_ids = _TokenLenProxy(
+                len(range(len(req.full_untruncated_fill_ids))[:up_to])
+            )
+        else:
+            token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:
             if is_finished:
@@ -1201,12 +1324,21 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
-        radix_key = RadixKey(
-            token_ids[:effective_cache_len],
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        )
+        if use_o1_key_view:
+            radix_key = RadixKey(
+                req.full_untruncated_fill_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                limit=max(0, effective_cache_len),
+                cache_salt=req.cache_salt,
+            )
+        else:
+            radix_key = RadixKey(
+                token_ids[:effective_cache_len],
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            )
 
         if (
             not is_finished
@@ -1231,7 +1363,107 @@ class UnifiedRadixCache(BasePrefixCache):
 
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
-        values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+        replay_end = (
+            req.extend_end
+            if req.extend_end is not None and req.extend_end > len(token_ids)
+            else len(token_ids)
+        )
+        if not is_finished and self._lacks_swa_replay_proof(radix_key, replay_end):
+            # The insert would repoint this row onto tree SWA whose late-layer rows
+            # this request's next forward reads but nobody computed; keep the row
+            # private until the request finishes.
+            for comp in self._components_tuple:
+                comp.cleanup_after_caching_req(
+                    req, is_finished=is_finished, insert_params=insert_params
+                )
+            return
+
+        protected_len = req.kv.cache_protected_len
+        needs_full_prompt_split = (
+            len(self._components_tuple) == 1
+            and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
+            and 0
+            < (len(req.origin_input_ids) // self.page_size) * self.page_size
+            < page_aligned_len
+        )
+        anchor_chain = None
+        if (
+            fast_checkpoint
+            and not needs_full_prompt_split
+            and not req.is_retracted
+            and not req.is_dllm()
+            and protected_len > 0
+            and page_aligned_len >= protected_len
+            and req.last_node is not None
+            and req.lock is not None
+            and req.lock.node == req.last_node
+            and self._can_use_fast_checkpoint(insert_params)
+        ):
+            anchor_chain = self.tree_core.resolve_locked_anchor(
+                req.last_node, protected_len, radix_key
+            )
+
+        # Fast-path A1: identical page-aligned length already protected on a live
+        # locked anchor (e.g., PD inflight release after checkpoint_disagg_prefill).
+        if (
+            anchor_chain is not None
+            and page_aligned_len == protected_len
+            and insert_params.swa_branching_seqlen is None
+            and not req.lock.swa_released
+            and not req.lock.receipt.skipped_lock_components
+        ):
+            self.tree_core.touch_anchored_path(
+                anchor_chain,
+                insert_params.priority or 0,
+                inserted_len=insert_params.inserted_len,
+                refresh_insert_end=True,
+            )
+            req.kv.cache_inserted_len = max(
+                req.kv.cache_inserted_len, page_aligned_len
+            )
+            if not self._lock_matches_anchor_swa(req, anchor_chain):
+                self.unlock(req.lock)
+                req.lock = self.lock(req.last_node)
+            for comp in self._components_tuple:
+                comp.cleanup_after_caching_req(
+                    req,
+                    is_finished=is_finished,
+                    insert_result=None,
+                    insert_params=insert_params,
+                )
+            if self.enable_session_radix_cache and is_finished:
+                from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self.session_refs.register_session_ref(
+                        req, leaf=req.last_node
+                    )
+            return
+
+        # Fast-path A2: anchored suffix insert starting directly at req.last_node.
+        used_anchored_insert = (
+            anchor_chain is not None and page_aligned_len > protected_len
+        )
+        cold_track_adopted = (
+            envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get()
+            and not used_anchored_insert
+            and not needs_full_prompt_split
+            and protected_len == 0
+            and page_aligned_len > 0
+            and not self.tree_core.is_eagle
+            and insert_params.rotation_base is None
+        )
+        if used_anchored_insert:
+            values = kv_indices[protected_len:page_aligned_len].to(
+                dtype=torch.int64, copy=True
+            )
+            insert_params.anchor_node_id = req.last_node
+            insert_params.anchor_prefix_len = protected_len
+            insert_params.track_adopted_ranges = True
+        else:
+            values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+            if cold_track_adopted:
+                insert_params.track_adopted_ranges = True
 
         insert_params.key = radix_key
         insert_params.value = values
@@ -1257,45 +1489,76 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
         ):
-            self.insert(
-                replace(
-                    insert_params,
-                    key=prompt_key,
-                    value=values[: len(prompt_key)],
-                    prev_prefix_len=len(prompt_key),
-                    inserted_len=len(prompt_key),
-                    priority=min(
-                        insert_params.priority + 1, torch.iinfo(torch.int64).max
-                    ),
+            prompt_key = RadixKey(
+                req.origin_input_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            ).page_aligned(self.page_size)
+            if 0 < len(prompt_key) < len(radix_key):
+                self.insert(
+                    replace(
+                        insert_params,
+                        key=prompt_key,
+                        value=values[: len(prompt_key)],
+                        prev_prefix_len=len(prompt_key),
+                        inserted_len=len(prompt_key),
+                        priority=min(
+                            insert_params.priority + 1, torch.iinfo(torch.int64).max
+                        ),
+                    )
                 )
-            )
 
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node
-        new_indices = self.path_device_indices(new_last_node)
         new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        protected_len = req.kv.cache_protected_len
+        skip_pool_rebind = (
+            (used_anchored_insert or cold_track_adopted)
+            and result.prefix_len == protected_len
+            and result.adopted_ranges is not None
+            and result.adopted_ranges.get(BASE_COMPONENT_TYPE)
+            == [(protected_len, page_aligned_len)]
         )
-        assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
-        )
+        if skip_pool_rebind:
+            new_indices_len = page_aligned_len
+            assert protected_len <= new_indices_len + self.page_size - 1, (
+                f"{protected_len=}, {new_indices_len=}, {page_aligned_len=}"
+            )
+            assert (
+                new_prefix_len <= new_indices_len
+                and new_indices_len == page_aligned_len
+            ), f"{new_prefix_len=}, {new_indices_len=}, {page_aligned_len=}"
+        else:
+            if use_o1_key_view and hasattr(
+                self.tree_core, "collect_full_device_indices_tail"
+            ):
+                new_indices_len, new_tail_indices = (
+                    self.tree_core.collect_full_device_indices_tail(
+                        new_last_node, self.root_node_handle(), protected_len
+                    )
+                )
+            else:
+                new_indices = self.path_device_indices(new_last_node)
+                new_indices_len = len(new_indices)
+                new_tail_indices = new_indices[protected_len:]
+            assert protected_len <= new_indices_len + self.page_size - 1, (
+                f"{protected_len=}, {new_indices_len=}, {page_aligned_len=}"
+            )
+            assert (
+                new_prefix_len <= new_indices_len
+                and new_indices_len == page_aligned_len
+            ), f"{new_prefix_len=}, {new_indices_len=}, {page_aligned_len=}"
+            if not use_o1_key_view or len(new_tail_indices) > 0:
+                self.req_to_token_pool.write(
+                    (req.kv.req_pool_idx, slice(protected_len, new_indices_len)),
+                    new_tail_indices,
+                )
 
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
@@ -1314,7 +1577,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # Update req fields
-        req.kv.cache_protected_len = len(new_indices)
+        req.kv.cache_protected_len = new_indices_len
         req.last_node = new_last_node
 
         # cleanup
@@ -1370,6 +1633,15 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
     # ---- Internal Helpers ----
+
+    def _lacks_swa_replay_proof(self, radix_key: RadixKey, extend_end: int) -> bool:
+        if not self._checks_swa_replay_proof():
+            return False
+        params = MatchPrefixParams(key=radix_key, swa_replay_end=extend_end)
+        existing = self.tree_core.match_prefix(params)
+        self._apply_cache_actions(existing.cache_actions)
+        swa = self.components[ComponentType.SWA]
+        return swa.bounded_replay_match_limit(params, existing) is not None
 
     def _apply_cache_actions(
         self, actions: list[CacheAction | ComponentAction]
@@ -1434,6 +1706,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
     ) -> int:
         """Evict host resources for a specific component to free host pool space."""
+        self._hicache_sync_needed = True
         if self.host_memory_mode == "buffer_only":
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
@@ -1554,6 +1827,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def backup_kv_cache(self, req: Req) -> Optional[RetractionBackup]:
         """Back up device KV to the host pool; None when it cannot fit after reclaim."""
         assert req.seqlen > 1
+        self._hicache_sync_needed = True
 
         device_indices, extra_transfers = self._retraction_device_transfers(req)
         allocation = self.cache_controller.allocate_host_transfers(
@@ -1650,6 +1924,7 @@ class UnifiedRadixCache(BasePrefixCache):
         loop runs for leaves, reusable by component evictors ahead of an
         internal-state tombstone. Returns True once the backup is committed.
         """
+        self._hicache_sync_needed = True
         # An auxiliary backup may already cover this node under another ack.
         # Finish it before building a new transfer and claiming ack ownership.
         if self.ongoing_write_through:
@@ -1682,6 +1957,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self, action: BackupKV, write_back: bool = False
     ) -> int:
         """Run a backup action top-down, stopping at the first failed backup."""
+        self._hicache_sync_needed = True
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -1817,6 +2093,7 @@ class UnifiedRadixCache(BasePrefixCache):
         req=None,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
+        self._hicache_sync_needed = True
         if self.cache_controller is None:
             return False
 
@@ -2175,7 +2452,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 ct,
                 last_host_node_id,
                 CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
+                token_ids=prefetch_key.raw_token_ids(),
                 prefetch_tokens=len(prefetch_key),
                 staging_tokens=prep.staging_tokens,
                 last_hash=last_hash,
@@ -3402,6 +3679,32 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def _has_lockstep_hicache_sync_group(self) -> bool:
+        """True iff `_all_reduce_attn_groups()` stays within lock-step ranks.
+
+        When neither `attn_cp_group` nor `attn_tp_group` has world_size > 1 and
+        `tp_world_size > 1`, `_all_reduce_attn_groups()` falls back to
+        `self.tp_group`, which under DP-attention (attn_dp > 1, attn_cp =
+        attn_tp = 1) spans independent DP ranks. Skipping an idle collective on
+        a subset of DP ranks would deadlock that fallback `all_reduce`.
+        """
+        if self.tp_world_size <= 1:
+            return True
+        for group in (self.attn_cp_group, self.attn_tp_group):
+            if group is not None and torch.distributed.get_world_size(group=group) > 1:
+                return True
+        return False
+
+    def _can_skip_idle_hicache_sync(self) -> bool:
+        return (
+            envs.SGLANG_OPT_SKIP_IDLE_HICACHE_SYNC.get()
+            and not self.enable_storage
+            and not self.enable_storage_metrics
+            and self.buffer_pipeline is None
+            and self.pp_size == 1
+            and self._has_lockstep_hicache_sync_group()
+        )
+
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -3432,6 +3735,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        track_inflight = self._can_skip_idle_hicache_sync()
+        if track_inflight:
+            local_inflight = (
+                (
+                    len(getattr(cc, "write_queue", ()))
+                    + len(getattr(cc, "load_queue", ()))
+                    + len(cc.ack_write_queue)
+                    + len(cc.ack_load_queue)
+                    if cc is not None
+                    else 0
+                )
+                + len(self.ongoing_write_through)
+                + len(self.ongoing_load_back)
+            )
+            inflight_tail = (-local_inflight,)
+        else:
+            inflight_tail = ()
+
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order matched on every rank.
         digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -3440,6 +3761,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
+                *inflight_tail,
                 digest,
                 -digest,
             ],
@@ -3455,10 +3777,16 @@ class UnifiedRadixCache(BasePrefixCache):
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims diverged across PP/TP ranks"
         )
+        if track_inflight:
+            if -count_values[-3] == 0:
+                self._hicache_sync_needed = False
+            storage_counts = tuple(count_values[2:-3])
+        else:
+            storage_counts = tuple(count_values[2:-2])
         return (
             count_values[0],
             count_values[1],
-            tuple(count_values[2:-2]),
+            storage_counts,
             extra_pool_names,
         )
 
@@ -3582,6 +3910,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[tuple[int, NodeId]]:
         """Only buffer mode returns None: its admission retries without
         committing a load."""
+        self._hicache_sync_needed = True
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -3665,6 +3994,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
+
+        if self._can_skip_idle_hicache_sync() and not self._hicache_sync_needed:
+            return
 
         (
             write_finish_count,
@@ -3753,7 +4085,12 @@ class UnifiedRadixCache(BasePrefixCache):
         swa = self.components.get(ComponentType.SWA)
         if swa is None or not swa.sliding_window_size:
             return 0
-        if self.decoder_swa_bounded_replay and not self.session.will_lend_record(req):
+        if (
+            self.decoder_swa_bounded_replay
+            and not self.session.will_lend_record(req)
+            # The proof check caps the match at its actual boundary instead.
+            and not self._checks_swa_replay_proof()
+        ):
             return swa.sliding_window_size
         if not is_unified_kv_triton():
             return 0

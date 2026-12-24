@@ -418,8 +418,11 @@ class TpModelWorker(BaseTpWorker):
 
         # Validation
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
+        from sglang.srt.managers.utils import compute_num_reserved_tokens
+
+        reserved_spec_tokens = compute_num_reserved_tokens()
         max_req_len = min(
-            self.model_config.context_len - 1,
+            self.model_config.context_len - 1 - reserved_spec_tokens,
             self.model_runner.effective_logical_max_total_num_tokens - 1,
         )
         assert max_req_len > 0, "Memory pool size is too small"
@@ -565,8 +568,11 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
+        from sglang.srt.managers.utils import compute_num_reserved_tokens
+
+        reserved_spec_tokens = compute_num_reserved_tokens()
         max_req_len = min(
-            self.model_config.context_len - 1,
+            self.model_config.context_len - 1 - reserved_spec_tokens,
             kv_capacity - 1,
         )
         max_req_input_len = max_req_len - 5
@@ -629,6 +635,7 @@ class TpModelWorker(BaseTpWorker):
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         return_kv_loc_plan: bool = False,
+        extend_position_info=None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -655,6 +662,9 @@ class TpModelWorker(BaseTpWorker):
                 self.model_runner,
                 capture_hidden_mode=capture_hidden_mode,
                 return_hidden_states_before_norm=False,
+                extend_position_info=(
+                    extend_position_info if folded is None else None
+                ),
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)

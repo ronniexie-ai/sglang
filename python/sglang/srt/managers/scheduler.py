@@ -13,6 +13,7 @@
 # ==============================================================================
 """A scheduler that manages a tensor parallel GPU worker."""
 
+import concurrent.futures
 import dataclasses
 import faulthandler
 import logging
@@ -111,6 +112,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -190,6 +192,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    bootstrap_params_error,
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
@@ -353,6 +356,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_mps,
+    jit_manifest,
     kill_itself_when_parent_died,
     rank_consensus_checker,
     require_mlp_sync,
@@ -370,6 +374,7 @@ from sglang.srt.utils.hf_transformers_utils import (
 )
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from sglang.srt.utils.w16_numa_pin import apply_w16_scheduler_cpu_pin
 from sglang.srt.utils.weight_versions import (
     compute_weight_version_spans,
     record_weight_version_events,
@@ -456,6 +461,7 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    _w16_ingest_phase1: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -539,6 +545,8 @@ class Scheduler(
             dist_port=self.nccl_port,
         )
         bootstrap.init_layer_runtime(model_config=self.model_config)
+        if dsv41_sm90_on("startup"):
+            jit_manifest.maybe_install_recorder()
 
         # Init metrics stats
         self.init_metrics_collector()
@@ -1347,6 +1355,7 @@ class Scheduler(
         self.forward_sleep_time = None
         self._engine_paused = False
         self._deferred_input_requests: List = []
+        self._w16_ingest_phase1 = False
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -1640,6 +1649,11 @@ class Scheduler(
             self.disagg_prefill_pending_chunk_rids: Set[str] = set()
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            self._init_w17_prelaunch_index_snapshot()
+            self._init_w25_fake_bootstrap_fastpath()
+            init_w30 = getattr(self, "_init_w30_midforward_pbr_flush", None)
+            if callable(init_w30):
+                init_w30()
 
         if (
             self.enable_unified_memory
@@ -1967,6 +1981,10 @@ class Scheduler(
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()
+        if getattr(self, "_w17_prelaunch_snapshot_enabled", False) or getattr(
+            self, "_w17_retained_quarantine_pools", None
+        ):
+            self._drain_w17_prelaunch_index_snapshots(quiescent=True, destroy_pools=True)
         destroy_global_experts_capturer()
         destroy_global_indexer_capturer()
 
@@ -2217,6 +2235,14 @@ class Scheduler(
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+        elif (
+            self._w16_ingest_phase1
+            and not self.session_controller.sessions
+            and self.flush_wrapper._pending is None
+            and getattr(self, "external_corpus_manager", None) is None
+            and not self._event_loop_should_restart
+        ):
+            return recv_reqs
         self.process_input_requests(recv_reqs)
         return recv_reqs
 
@@ -2469,6 +2495,8 @@ class Scheduler(
         return get_serving().tokenizer_path
 
     def init_request_receiver(self) -> None:
+        # Arrivals the DP controller weighs against what it sent (DeepSeek-V4.1 decode).
+        self.num_received_reqs = 0
         self.request_receiver = SchedulerRequestReceiver(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_from_rpc=self.ipc_channels.recv_from_rpc,
@@ -2480,9 +2508,21 @@ class Scheduler(
             max_recv_per_poll=self.max_recv_per_poll,
             stream_output=lambda *a, **kw: self.output_streamer.stream_output(*a, **kw),
             get_last_batch=lambda: self.last_batch,
+            fail_before_handoff=(
+                self.disagg_prefill_bootstrap_queue.fail_before_handoff
+                if self.disaggregation_mode == DisaggregationMode.PREFILL
+                else None
+            ),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            count_received_reqs=(
+                self._count_received_reqs if dsv41_sm90_on("runtime") else None
+            ),
         )
+        self._w16_ingest_phase1 = bool(self.request_receiver.ingest_phase1)
+
+    def _count_received_reqs(self, num_reqs: int) -> None:
+        self.num_received_reqs += num_reqs
 
     def init_dp_attn_adapter(self) -> None:
         # Spec workers have no .model_runner of their own; the prefill graph
@@ -2627,6 +2667,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_num_received_reqs=lambda: self.num_received_reqs,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
         )
 
@@ -3157,6 +3198,18 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            # Requests that bypass the tokenizer's validation get it here.
+            error_msg = bootstrap_params_error(
+                bootstrap_room=recv_req.bootstrap_room,
+                bootstrap_port=recv_req.bootstrap_port,
+            )
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if req.return_sampling_mask:
             if (
                 self.disaggregation_mode != DisaggregationMode.NULL
@@ -3476,6 +3529,8 @@ class Scheduler(
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.update_finish_state()
         self.output_streamer.stream_output([req], req.return_logprob)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.disagg_prefill_bootstrap_queue.fail_before_handoff(req, reason.message)
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
         if not self._set_or_validate_priority(req):
@@ -4110,6 +4165,7 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return None, running_batch
@@ -4649,7 +4705,17 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req)
+            capture_run = getattr(self, "_w17_prelaunch_capture_and_run_forward", None)
+            if capture_run is not None:
+                return capture_run(batch, pp_proxy_tensors)
 
+        return self._run_batch_forward(batch, pp_proxy_tensors=pp_proxy_tensors)
+
+    def _run_batch_forward(
+        self,
+        batch: ScheduleBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         # Run forward
         if self.is_generation:
             if self.enable_overlap:
@@ -5512,8 +5578,15 @@ class Scheduler(
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
 
-    def flush_cache(self, empty_cache: bool = True):
+    def flush_cache(self, empty_cache: Optional[bool] = None):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        if empty_cache is None:
+            skip_empty = os.getenv(
+                "SGLANG_OPT_W72_FLUSH_SKIP_EMPTY_CACHE", "0"
+            ).strip().lower() in ("1", "true", "yes", "on")
+            do_empty_cache = not skip_empty
+        else:
+            do_empty_cache = bool(empty_cache)
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
             self.cur_batch_for_debug = None
             self.last_batch = None
@@ -5521,13 +5594,17 @@ class Scheduler(
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
+            if getattr(self, "_w17_prelaunch_snapshot_enabled", False) or getattr(
+                self, "_w17_retained_quarantine_pools", None
+            ):
+                self._drain_w17_prelaunch_index_snapshots(quiescent=True)
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
-            if empty_cache:
+            if do_empty_cache:
                 current_platform.empty_cache()
             # Per-DP-group leader logs once: ranks within a DP group are
             # state-synchronous, but DP groups may diverge.
@@ -5652,12 +5729,99 @@ class Scheduler(
         )
 
     def collect_inflight_reqs(self) -> Set[Req]:
-        return {
+        reqs = {
             req
             for batch in self._collect_inflight_batches()
             if batch is not None
             for req in batch.reqs
         }
+        if (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and getattr(self, "disagg_decode_prealloc_queue", None) is not None
+        ):
+            held = getattr(
+                self.disagg_decode_prealloc_queue, "held_rebootstrap_reqs", None
+            )
+            if held:
+                reqs.update(held)
+        return reqs
+
+    @staticmethod
+    def _matches_abort_rid(
+        req_rid: str,
+        recv_req: AbortReq,
+        *,
+        allow_batch_children: bool = True,
+    ) -> bool:
+        if recv_req.abort_all:
+            return True
+        target_rid = recv_req.rid
+        if not target_rid:
+            return False
+        if req_rid == target_rid:
+            return True
+        # Preserve batch-parent cancellation only for `_normalize_rid`'s explicit
+        # `{parent}_{index}` numeric suffix when no exact match exists, so
+        # cancelling `job-1` never matches sibling prefixes like `job-10`.
+        if allow_batch_children and req_rid.startswith(f"{target_rid}_"):
+            suffix = req_rid[len(target_rid) + 1 :]
+            if suffix and suffix.isascii() and suffix.isdigit():
+                return True
+        return False
+
+    def _has_exact_abort_rid_match(self, target_rid: str) -> bool:
+        if not target_rid:
+            return False
+        if self.chunked_req is not None and self.chunked_req.rid == target_rid:
+            return True
+        if any(req.rid == target_rid for req in self.waiting_queue):
+            return True
+        if self.mm_receiver is not None:
+            waiting_list = getattr(self.mm_receiver, "waiting_list", None)
+            if waiting_list and any(w.rid == target_rid for w in waiting_list):
+                return True
+        grammar_queue = getattr(
+            getattr(self, "grammar_manager", None), "grammar_queue", None
+        )
+        if grammar_queue and any(req.rid == target_rid for req in grammar_queue):
+            return True
+        if self.dllm_config is not None and getattr(self, "dllm_manager", None) is not None:
+            for queue_name in ("waiting_queue", "staging_queue"):
+                q = getattr(self.dllm_manager, queue_name, None)
+                if q and any(req.rid == target_rid for req in q):
+                    return True
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if any(
+                req.rid == target_rid
+                for req in self.disagg_prefill_bootstrap_queue.queue
+            ):
+                return True
+            if any(req.rid == target_rid for req in self.disagg_prefill_inflight_queue):
+                return True
+        elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if any(
+                decode_req.req.rid == target_rid
+                for decode_req in self.disagg_decode_prealloc_queue.queue
+            ):
+                return True
+            if any(
+                decode_req.req.rid == target_rid
+                for decode_req in self.disagg_decode_transfer_queue.queue
+            ):
+                return True
+            if any(
+                decode_req.rid == target_rid
+                for decode_req in self.disagg_decode_prealloc_queue.retracted_queue
+            ):
+                return True
+            held = getattr(
+                self.disagg_decode_prealloc_queue, "held_rebootstrap_reqs", None
+            )
+            if held and any(req.rid == target_rid for req in held):
+                return True
+        if any(req.rid == target_rid for req in self.collect_inflight_reqs()):
+            return True
+        return False
 
     def _collect_inflight_batches(self) -> list[ScheduleBatch | None]:
         if get_parallel().pp_size == 1:
@@ -5670,19 +5834,63 @@ class Scheduler(
         return inflight_batches
 
     def abort_request(self, recv_req: AbortReq):
+        if not recv_req.abort_all and not recv_req.rid:
+            return
+        allow_batch_children = (
+            True
+            if recv_req.abort_all
+            else not self._has_exact_abort_rid_match(recv_req.rid)
+        )
+
         if (chunked_req := self.chunked_req) is not None:
-            if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
+            if self._matches_abort_rid(
+                chunked_req.rid, recv_req, allow_batch_children=allow_batch_children
+            ):
                 self._pending_chunked_abort_req = chunked_req
 
         # todo hisparse, release resources for abort requests in hisparse coordinator
         # Abort requests still waiting for encoder embeddings (EPD language-only)
         if self.mm_receiver is not None:
-            self.mm_receiver.abort_waiting_requests(recv_req)
+            waiting_list = getattr(self.mm_receiver, "waiting_list", None)
+            if recv_req.abort_all or waiting_list is None:
+                self.mm_receiver.abort_waiting_requests(recv_req)
+            else:
+                matched_mm_rids = [
+                    w.rid
+                    for w in waiting_list
+                    if self._matches_abort_rid(
+                        w.rid, recv_req, allow_batch_children=allow_batch_children
+                    )
+                ]
+                if matched_mm_rids:
+                    has_spurious_prefix = any(
+                        w.rid.startswith(recv_req.rid)
+                        and w.rid not in matched_mm_rids
+                        for w in waiting_list
+                    )
+                    if not has_spurious_prefix:
+                        self.mm_receiver.abort_waiting_requests(recv_req)
+                    else:
+                        recv_finished_reason = getattr(
+                            recv_req, "finished_reason", None
+                        )
+                        recv_abort_message = getattr(recv_req, "abort_message", None)
+                        for exact_rid in matched_mm_rids:
+                            abort_kwargs: Dict[str, Any] = {"rid": exact_rid}
+                            if recv_finished_reason is not None:
+                                abort_kwargs["finished_reason"] = recv_finished_reason
+                            if recv_abort_message is not None:
+                                abort_kwargs["abort_message"] = recv_abort_message
+                            self.mm_receiver.abort_waiting_requests(
+                                AbortReq(**abort_kwargs)
+                            )
 
         # Delete requests in the waiting queue
         to_del = []
         for i, req in enumerate(self.waiting_queue):
-            if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+            if self._matches_abort_rid(
+                req.rid, recv_req, allow_batch_children=allow_batch_children
+            ):
                 to_del.append(i)
 
         # Sort in reverse order to avoid index issues when deleting
@@ -5696,7 +5904,10 @@ class Scheduler(
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
             self.send_abort_output(
-                _make_abort_req(req, finished_reason=recv_req.finished_reason), req
+                _make_abort_req(
+                    req, finished_reason=getattr(recv_req, "finished_reason", None)
+                ),
+                req,
             )
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
@@ -5732,13 +5943,25 @@ class Scheduler(
         # Abort method 2: call `set_finish_with_abort`
         # The request will still run one prefill forward pass.
         # In this case, we change the input_ids to be only one token to make this prefill cheap.
-        self.grammar_manager.abort_requests(recv_req)
+        if recv_req.abort_all or not hasattr(self.grammar_manager, "grammar_queue"):
+            self.grammar_manager.abort_requests(recv_req)
+        else:
+            for req in self.grammar_manager.grammar_queue:
+                if self._matches_abort_rid(
+                    req.rid, recv_req, allow_batch_children=allow_batch_children
+                ):
+                    logger.debug(f"Abort grammar queue request. {req.rid=}")
+                    if isinstance(req.grammar, concurrent.futures.Future) and req.grammar:
+                        req.grammar.cancel()
+                    req.set_finish_with_abort("Aborted by AbortReq.")
 
         # Delete requests not in the waiting queue when PD disaggregation is enabled
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # Abort requests that have not yet been bootstrapped
             for req in self.disagg_prefill_bootstrap_queue.queue:
-                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                if self._matches_abort_rid(
+                    req.rid, recv_req, allow_batch_children=allow_batch_children
+                ):
                     logger.debug(f"Abort bootstrap queue request. {req.rid=}")
                     self._release_aborted_request(req)
 
@@ -5749,7 +5972,9 @@ class Scheduler(
 
             # Abort in-flight requests
             for req in self.disagg_prefill_inflight_queue:
-                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                if self._matches_abort_rid(
+                    req.rid, recv_req, allow_batch_children=allow_batch_children
+                ):
                     logger.debug(f"Abort inflight queue request. {req.rid=}")
                     if hasattr(req.disagg_kv_sender, "abort"):
                         req.disagg_kv_sender.abort()
@@ -5757,7 +5982,11 @@ class Scheduler(
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             # Abort requests that have not yet finished preallocation
             for decode_req in self.disagg_decode_prealloc_queue.queue:
-                if recv_req.abort_all or decode_req.req.rid.startswith(recv_req.rid):
+                if self._matches_abort_rid(
+                    decode_req.req.rid,
+                    recv_req,
+                    allow_batch_children=allow_batch_children,
+                ):
                     logger.debug(f"Abort prealloc queue request. {decode_req.req.rid=}")
                     decode_req.kv_receiver.abort()
                     if get_parallel().pp_size > 1:
@@ -5765,7 +5994,11 @@ class Scheduler(
 
             # Abort requests waiting for kvcache to release tree cache
             for decode_req in self.disagg_decode_transfer_queue.queue:
-                if recv_req.abort_all or decode_req.req.rid.startswith(recv_req.rid):
+                if self._matches_abort_rid(
+                    decode_req.req.rid,
+                    recv_req,
+                    allow_batch_children=allow_batch_children,
+                ):
                     logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
                     if decode_req.host_staged:
                         # Keep the host destination alive until prefill stops writing.
@@ -5780,7 +6013,11 @@ class Scheduler(
             if self.disagg_decode_prealloc_queue.retracted_queue:
                 remaining_retracted = []
                 for decode_req in self.disagg_decode_prealloc_queue.retracted_queue:
-                    if recv_req.abort_all or decode_req.rid.startswith(recv_req.rid):
+                    if self._matches_abort_rid(
+                        decode_req.rid,
+                        recv_req,
+                        allow_batch_children=allow_batch_children,
+                    ):
                         discard_kv_cache_backup(
                             decode_req,
                             self.tree_cache,
@@ -5791,16 +6028,66 @@ class Scheduler(
                         remaining_retracted.append(decode_req)
                 self.disagg_decode_prealloc_queue.retracted_queue = remaining_retracted
 
+            # Abort requests retracted during pause_generation and staged for rebootstrap
+            # so continue_generation cannot resurrect already-cancelled work.
+            held_rebootstrap = getattr(
+                self.disagg_decode_prealloc_queue, "held_rebootstrap_reqs", None
+            )
+            if held_rebootstrap:
+                remaining_held = []
+                matched_held = []
+                for req in held_rebootstrap:
+                    if self._matches_abort_rid(
+                        req.rid,
+                        recv_req,
+                        allow_batch_children=allow_batch_children,
+                    ):
+                        matched_held.append(req)
+                    else:
+                        remaining_held.append(req)
+                self.disagg_decode_prealloc_queue.held_rebootstrap_reqs = remaining_held
+                abort_message = getattr(recv_req, "abort_message", None)
+                for req in matched_held:
+                    if not req.finished():
+                        if abort_message:
+                            req.finished_reason = FINISH_ABORT(
+                                abort_message,
+                                HTTPStatus.SERVICE_UNAVAILABLE,
+                            )
+                        else:
+                            req.finished_reason = FINISH_ABORT()
+                        req.pd_rebootstrap_in_progress = False
+                        req.pd_rebootstrap_forced_output_id = None
+                        self._release_aborted_request(req)
+                        if getattr(self, "beam_coordinator", None) is not None:
+                            self.beam_coordinator.retire_group(req)
+                        if getattr(req, "kv", None) is not None and (
+                            req.kv.holds_kv or req.kv.holds_mamba
+                        ):
+                            release_kv_cache(req, self.tree_cache, checkpoint=False)
+                        finished_reason = (
+                            req.finished_reason.to_json()
+                            if hasattr(req.finished_reason, "to_json")
+                            else req.finished_reason
+                        )
+                        self.send_abort_output(
+                            _make_abort_req(req, finished_reason=finished_reason),
+                            req,
+                        )
+                        logger.debug(
+                            f"Abort held rebootstrap request. {req.rid=}"
+                        )
+
         # Delete requests in the running batch
         for req in self.collect_inflight_reqs():
-            if not req.finished() and (
-                recv_req.abort_all or req.rid.startswith(recv_req.rid)
+            if not req.finished() and self._matches_abort_rid(
+                req.rid, recv_req, allow_batch_children=allow_batch_children
             ):
                 # Abort method 3: set `to_finish`
                 # The request will still run one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
-                if recv_req.abort_message:
+                if getattr(recv_req, "abort_message", None):
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.to_finish = FINISH_ABORT(
                         recv_req.abort_message, HTTPStatus.SERVICE_UNAVAILABLE
@@ -5947,6 +6234,36 @@ class Scheduler(
             self.disaggregation_mode == DisaggregationMode.DECODE
             and self.disagg_decode_prealloc_queue is not None
         ):
+            held_rebootstrap = getattr(
+                self.disagg_decode_prealloc_queue, "held_rebootstrap_reqs", None
+            )
+            if held_rebootstrap:
+                live_held = []
+                for req in held_rebootstrap:
+                    if req.finished() or getattr(req, "to_finish", None) is not None:
+                        if not req.finished():
+                            req.finished_reason = (
+                                req.to_finish
+                                if getattr(req, "to_finish", None) is not None
+                                else FINISH_ABORT()
+                            )
+                            req.pd_rebootstrap_in_progress = False
+                            req.pd_rebootstrap_forced_output_id = None
+                            self._release_aborted_request(req)
+                            if getattr(self, "beam_coordinator", None) is not None:
+                                self.beam_coordinator.retire_group(req)
+                            finished_reason = (
+                                req.finished_reason.to_json()
+                                if hasattr(req.finished_reason, "to_json")
+                                else req.finished_reason
+                            )
+                            self.send_abort_output(
+                                _make_abort_req(req, finished_reason=finished_reason),
+                                req,
+                            )
+                        continue
+                    live_held.append(req)
+                self.disagg_decode_prealloc_queue.held_rebootstrap_reqs = live_held
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
         self._engine_paused = False
         if self._pause_started_at is not None:
@@ -6296,12 +6613,44 @@ def configure_scheduler_process(
     suppress_other_loggers()
 
     # Set cpu affinity to this gpu process
-    if envs.SGLANG_SET_CPU_AFFINITY.get():
+    if envs.SGLANG_OPT_H200_P_CPU_PIN_SCHED_SPEC.get():
+        if envs.SGLANG_SET_CPU_AFFINITY.get():
+            raise ValueError(
+                "Cannot enable both SGLANG_SET_CPU_AFFINITY=1 and "
+                "SGLANG_OPT_H200_P_CPU_PIN_SCHED_SPEC; disable "
+                "SGLANG_SET_CPU_AFFINITY when using Wave 16 NUMA pinning."
+            )
+    elif envs.SGLANG_SET_CPU_AFFINITY.get():
         set_gpu_proc_affinity(gpu_id)
     if not envs.SGLANG_NUMA_BIND_V2.get():
         numa_node = get_numa_node_if_available(server_args, gpu_id)
         if numa_node is not None:
             numa_bind_to_node(numa_node)
+    if envs.SGLANG_OPT_H200_P_CPU_PIN_SCHED_SPEC.get():
+        local_rank: Optional[int] = None
+        if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get():
+            nnodes = max(parallel.nnodes, 1)
+            pp_size_per_node = max(parallel.pp_size // nnodes, 1)
+            nnodes_per_tp_group = max(nnodes // max(parallel.pp_size, 1), 1)
+            tp_size_per_node = max(parallel.tp_size // nnodes_per_tp_group, 1)
+            dp_offset = 0
+            if (
+                parallel.num_dp_ranks > 1
+                and not parallel.attn_dp_enabled
+                and parallel.dp_rank is not None
+            ):
+                local_dp_replicas = max(parallel.num_dp_ranks // nnodes, 1)
+                dp_offset = (
+                    (parallel.dp_rank % local_dp_replicas)
+                    * pp_size_per_node
+                    * tp_size_per_node
+                )
+            local_rank = (
+                dp_offset
+                + (parallel.pp_rank % pp_size_per_node) * tp_size_per_node
+                + (parallel.tp_rank % tp_size_per_node)
+            )
+        apply_w16_scheduler_cpu_pin(gpu_id, local_rank=local_rank)
 
 
 def run_scheduler_process(

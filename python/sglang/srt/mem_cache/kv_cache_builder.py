@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
@@ -264,22 +266,142 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     return backend
 
 
+def _validate_dsv41_cuda_decode_radix_pool(
+    *,
+    model_config: ModelConfig,
+    token_to_kv_pool: object,
+    enable_hierarchical_cache: bool,
+    enable_offload_kvcache: bool,
+    host_receive_threshold: float,
+    enable_decoder_swa_bounded_replay: bool,
+    dcp_enabled: bool,
+) -> None:
+    """Fail-closed gate for CUDA paged-SWA DeepSeek-V4.1 decode radix cache."""
+    prefix = "SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE=1 rejected: "
+    if dsv41_sm90_on("pd") is not True:
+        raise ValueError(
+            prefix
+            + "requires DeepSeek-V4.1 SM90 PD quarantine "
+            '(SGLANG_OPT_DSV41_SM90=1 without "pd" in SGLANG_OPT_DSV41_SM90_DISABLE)'
+        )
+    if envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get() is not True:
+        raise ValueError(
+            prefix + "requires SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=1"
+        )
+    deferred_timeout = (
+        envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+    )
+    if (
+        isinstance(deferred_timeout, bool)
+        or not isinstance(deferred_timeout, (int, float))
+        or not math.isfinite(deferred_timeout)
+        or deferred_timeout <= 0
+    ):
+        raise ValueError(
+            prefix
+            + "requires positive finite "
+            f"SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT (got {deferred_timeout!r})"
+        )
+    if enable_hierarchical_cache:
+        raise ValueError(prefix + "incompatible with --enable-hierarchical-cache")
+    if enable_offload_kvcache:
+        raise ValueError(
+            prefix + "incompatible with --disaggregation-decode-enable-offload-kvcache"
+        )
+    if (
+        isinstance(host_receive_threshold, bool)
+        or not isinstance(host_receive_threshold, (int, float))
+        or not math.isfinite(host_receive_threshold)
+        or host_receive_threshold != 1
+    ):
+        raise ValueError(
+            prefix
+            + f"requires --disaggregation-decode-host-receive-threshold == 1 (got {host_receive_threshold!r})"
+        )
+    if enable_decoder_swa_bounded_replay:
+        raise ValueError(
+            prefix + "incompatible with --enable-decoder-swa-bounded-replay on decode"
+        )
+    if dcp_enabled:
+        raise ValueError(prefix + "incompatible with DCP (--dcp-size > 1)")
+    if getattr(model_config, "is_hybrid_swa_compress", False):
+        raise ValueError(prefix + "incompatible with SWA-compress models")
+    if not isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
+        raise ValueError(
+            prefix
+            + f"requires DeepSeekV4TokenToKVPool (dsv4_needs_rebootstrap), got {type(token_to_kv_pool).__name__}"
+        )
+    if (
+        getattr(token_to_kv_pool, "request_window", None) is not None
+        or getattr(token_to_kv_pool, "swa_req_ring_size", None) is not None
+        or getattr(token_to_kv_pool, "swa_kv_pool", None) is None
+    ):
+        raise ValueError(
+            prefix
+            + "requires paged SWA pool (request_window=None, swa_req_ring_size=None)"
+        )
+    ps = getattr(token_to_kv_pool, "page_size", 0)
+    swa_ps = getattr(token_to_kv_pool, "swa_page_size", 0)
+    if (
+        type(ps) is not int
+        or type(swa_ps) is not int
+        or ps <= 1
+        or ps % 2 != 0
+        or swa_ps != ps
+    ):
+        raise ValueError(
+            prefix + f"requires even page_size > 1 == swa_page_size (got {ps!r}, {swa_ps!r})"
+        )
+    ratios = getattr(token_to_kv_pool, "compression_ratios", None)
+    if (
+        not isinstance(ratios, (list, tuple))
+        or not ratios
+        or any(type(r) is not int or r not in (0, 1, 2) for r in ratios)
+        or not any(r in (1, 2) for r in ratios)
+    ):
+        raise ValueError(
+            prefix
+            + f"requires DeepSeek-V4.1 ratios in {{0,1,2}} with ratio-1/2 layers, got {ratios!r}"
+        )
+    c_states = getattr(token_to_kv_pool, "compress_state_pools", None)
+    if not isinstance(c_states, (list, tuple)) or any(
+        p is not None
+        and (
+            getattr(p, "request_scoped", None) is not True
+            or type(getattr(p, "ratio", None)) is not int
+            or getattr(p, "ratio", None) != 2
+        )
+        for p in c_states
+    ):
+        raise ValueError(
+            prefix
+            + "requires all active compress_state_pools to have request_scoped is True and int ratio == 2"
+        )
+    idx_states = getattr(token_to_kv_pool, "indexer_compress_state_pools", None)
+    if not isinstance(idx_states, (list, tuple)) or any(p is not None for p in idx_states):
+        raise ValueError(prefix + "forbids page-addressed indexer_compress_state_pools")
+
+
 def validate_decode_radix_cache(
     *,
     model_config: ModelConfig,
     token_to_kv_pool: object,
     is_hybrid_swa: bool,
     enable_hierarchical_cache: bool,
-) -> None:
+    enable_offload_kvcache: bool = False,
+    host_receive_threshold: float = 1.0,
+    enable_decoder_swa_bounded_replay: bool = False,
+    dcp_enabled: bool = False,
+) -> bool:
     """Reject decode-side radix cache on KV layouts its prefix reuse cannot serve.
 
     SWA models go through the unified tree, whose component pools preserve the
     full-attention prefix while the SWA window is transferred fresh. Hybrid
     SSM/KDA uses UnifiedRadixCache's Mamba component (match + lock + CoW), the
-    same path as colocated serving.
+    same path as colocated serving. Returns True iff admitted via the opt-in W10 gate.
     """
     if not is_hybrid_swa:
-        return
+        return False
     if enable_hierarchical_cache:
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with sliding "
@@ -287,22 +409,37 @@ def validate_decode_radix_cache(
             "device-resident cache and is incompatible with "
             "--enable-hierarchical-cache."
         )
+    admitted_dsv41_paged = False
     # DeepSeek-V4 qualifies only on the unified KV layout (bf16 or fp8 rows): its
     # SWA ring and c128 state are request-scoped and always transferred whole, so
-    # the tree shares only the compressed full-attention pages.
+    # the tree shares only the compressed full-attention pages. Opt-in W10 gate
+    # admits DeepSeek-V4.1 paged SWA after verifying all structural & PD-drain invariants.
     if getattr(model_config, "is_deepseek_v4_arch", False) and not getattr(
         token_to_kv_pool, "_unified_kv", False
     ):
-        raise ValueError(
-            "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
-            "requires the unified KV layout "
-            "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton)."
-        )
+        if envs.SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE.get():
+            _validate_dsv41_cuda_decode_radix_pool(
+                model_config=model_config,
+                token_to_kv_pool=token_to_kv_pool,
+                enable_hierarchical_cache=enable_hierarchical_cache,
+                enable_offload_kvcache=enable_offload_kvcache,
+                host_receive_threshold=host_receive_threshold,
+                enable_decoder_swa_bounded_replay=enable_decoder_swa_bounded_replay,
+                dcp_enabled=dcp_enabled,
+            )
+            admitted_dsv41_paged = True
+        else:
+            raise ValueError(
+                "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
+                "requires the unified KV layout "
+                "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton)."
+            )
     if getattr(model_config, "is_hybrid_swa_compress", False):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache does not support "
             "SWA-compress models (e.g. Gemma4 / MiMo-V2) yet."
         )
+    return admitted_dsv41_paged
 
 
 def build_kv_cache(
@@ -375,12 +512,27 @@ def build_kv_cache(
         get_disagg().disaggregation_decode_enable_radix_cache
         and get_disagg().disaggregation_mode == "decode"
     ):
-        validate_decode_radix_cache(
+        if validate_decode_radix_cache(
             model_config=model_config,
             token_to_kv_pool=token_to_kv_pool,
             is_hybrid_swa=is_hybrid_swa,
             enable_hierarchical_cache=enable_hierarchical_cache,
-        )
+            enable_offload_kvcache=get_disagg().disaggregation_decode_enable_offload_kvcache,
+            host_receive_threshold=get_disagg().disaggregation_decode_host_receive_threshold,
+            enable_decoder_swa_bounded_replay=get_exec().features.enable_decoder_swa_bounded_replay,
+            dcp_enabled=parallel.dcp_enabled,
+        ):
+            # Decode always transfers the SWA tail fresh from prefill; allowing
+            # SWA-tombstoned internal nodes to match full-attention prefixes
+            # unlocks branching RAG prefix reuse without disabling SWA eviction.
+            swa_gates_prefix_match = False
+            logger.info(
+                "[W10-D1-DECODE-RADIX] Admitted CUDA paged-SWA DeepSeek-V4.1 "
+                "decode radix cache (page_size=%d, ratios=%s, swa_gates_prefix_match=False, "
+                "pd_quarantine=True)",
+                token_to_kv_pool.page_size,
+                sorted(set(token_to_kv_pool.compression_ratios)),
+            )
 
     effective_chunked_prefill_size = get_schedule().chunked_prefill_size
     if model_config.is_multimodal and uses_transformers_backend:

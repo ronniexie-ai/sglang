@@ -124,6 +124,11 @@ class GenerationBatchResult:
     # until the accepted path comes back over the relay.
     spec_verify_out_cache_loc: Optional[torch.Tensor] = None
 
+    # Wave 17 P-side pre-launch index snapshot attached in run_batch (ONLY when
+    # enabled on Prefill) and deterministically released on result completion,
+    # pre-dispatch exception, flush, or shutdown.
+    prelaunch_index_snapshot: Optional[Any] = None
+
     # The plan the forward wrote its KV through, when the caller asked for it
     # (`return_kv_loc_plan`): a speculative worker's own writes into the same
     # slots take their ids from it.
@@ -141,6 +146,12 @@ class GenerationBatchResult:
     # as batch_record_buf. Used for cross-stream tensor lifetime (e.g. a spec
     # V2 verify ForwardBatch whose tensors must outlive mid-iter SB rebinds).
     extra_keep_alive_refs: Optional[List[Any]] = None
+
+    # Owner of the graph-persistent buffers next_token_ids / accept_lens view
+    # (a folded DSpark accept); it fences their reuse on the result's D2H copy.
+    persistent_result_copy_owner: Optional[Any] = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
     # Routed experts: pending async D2H for overlap scheduling
     routed_experts_output: Optional[TopkCaptureOutput] = None
@@ -170,6 +181,14 @@ class GenerationBatchResult:
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
         """
+        owner = self.persistent_result_copy_owner
+        if owner is not None:
+            # Copy the graph-owned views first, so the reuse fence does not also
+            # wait for the optional outputs' D2H.
+            self._copy_token_results_to_cpu()
+            owner.record_result_copy_done()
+            # Do not retain the graph owner through the result queue.
+            self.persistent_result_copy_owner = None
         if return_logprob:
             if self.logits_output.next_token_logprobs is not None:
                 self.logits_output.next_token_logprobs = _async_d2h(
@@ -198,16 +217,8 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
-
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
-
-        if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
-
-        if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+        if owner is None:
+            self._copy_token_results_to_cpu()
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
@@ -229,6 +240,18 @@ class GenerationBatchResult:
         self.copy_auxiliary_output_to_cpu()
 
         self.copy_done.record()
+
+    def _copy_token_results_to_cpu(self) -> None:
+        self.next_token_ids = _async_d2h(self.next_token_ids)
+
+        if self.accept_lens is not None:
+            self.accept_lens = _async_d2h(self.accept_lens)
+
+        if self.block_accept_lens is not None:
+            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+
+        if self.cap_lens is not None:
+            self.cap_lens = _async_d2h(self.cap_lens)
 
     def copy_auxiliary_output_to_cpu(self) -> None:
         if self.logits_output is None or self.auxiliary_host_output is not None:
@@ -484,17 +507,32 @@ def msgpack_decode_explained(data: bytes) -> Any:
 def compute_num_reserved_tokens() -> int:
     """Output token slots reserved per request, on top of its input.
 
-    The current eagle implementation stores draft tokens in the output token
-    slots, so the context budget has to account for them; every other algorithm
-    reserves nothing. Shared by `TokenizerManager` and the rust server's
-    `server_args` handoff (`RustServer._build_server_args`), which needs the same
-    number to run the total-token check in Rust.
+    EAGLE stores draft tokens in output slots; DSpark/DFlash-family verify
+    windows similarly index positions up to ``seq_len + verify_w - 1`` (and up
+    to ``seq_len + 2 * verify_w - 2`` across an in-flight overlap step before
+    the previous step's finish check runs), so reserve the full verify-window
+    headroom to prevent out-of-bounds RoPE / gather indices at ``context_len``.
+    Shared by `TokenizerManager`, `TpModelWorker`, and the rust server's
+    `server_args` handoff (`RustServer._build_server_args`).
     """
     spec = get_spec()
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
-    if not algorithm.is_eagle():
-        return 0
-    return max(
-        spec.speculative_eagle_topk * spec.speculative_num_steps,
-        max_speculative_num_draft_tokens(),
-    )
+    if algorithm.is_eagle():
+        return max(
+            spec.speculative_eagle_topk * spec.speculative_num_steps,
+            max_speculative_num_draft_tokens(),
+        )
+    if algorithm.is_dspark() or algorithm.is_dflash_family():
+        verify_w = max_speculative_num_draft_tokens()
+        if verify_w is None:
+            if spec.speculative_dspark_block_size is not None:
+                verify_w = int(spec.speculative_dspark_block_size) + 1
+            elif spec.speculative_dflash_block_size is not None:
+                verify_w = int(spec.speculative_dflash_block_size)
+            else:
+                verify_w = 8
+        verify_w = max(1, int(verify_w))
+        # Reserve 2 * verify_w (12 for DSPARK block_size=5, verify_w=6) so
+        # overlap step t + t+1 never indexes >= context_len.
+        return 2 * verify_w
+    return 0

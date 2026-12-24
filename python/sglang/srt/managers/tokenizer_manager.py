@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import copy
+import ctypes
 import dataclasses
 import json
 import logging
+import math
 import os
 import pickle
 import signal
@@ -27,6 +30,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -62,13 +66,18 @@ from sglang.srt.beam_search.output import (
 )
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.receiver import (
+    create_mm_receiver,
+    epd_decode_uses_meta_only,
+    epd_meta_covers_request,
+)
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
@@ -127,6 +136,15 @@ from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerSc
 from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
     is_health_check_generate_req,
+)
+from sglang.srt.managers.w16_ingest_phase1 import (
+    W16_ROUTER_PASSTHROUGH_TAG,
+    can_strip_w16_tokenized_input_text,
+    can_use_w16d_router_passthrough,
+    is_w16_router_passthrough_req,
+    parse_w16_p_ingest_phase1_enabled,
+    prepare_w16_wire_req,
+    try_encode_w16_data_only_req,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
@@ -455,12 +473,200 @@ _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 # Grace period from ShutdownReq to SIGKILL for each scheduler.
 _SCHEDULER_EXIT_TIMEOUT_SECS = 15
 
+_DEFAULT_MALLOC_TRIM_INTERVAL_SECS = 60.0
+_DEFAULT_MALLOC_TRIM_MIN_COMPLETED = 1
+
+
+def _load_libc_malloc_trim() -> Optional[Callable[[int], int]]:
+    """Resolve glibc malloc_trim(0) when available, or return None."""
+    try:
+        libc = ctypes.CDLL(None)
+        fn = getattr(libc, "malloc_trim", None)
+        if fn is None:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_size_t]
+        fn.restype = ctypes.c_int
+        return fn
+    except Exception:
+        return None
+
+
+def _parse_trim_interval_secs() -> float:
+    raw = os.environ.get("SGLANG_MALLOC_TRIM_INTERVAL_SECS", "").strip()
+    if not raw:
+        return _DEFAULT_MALLOC_TRIM_INTERVAL_SECS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _DEFAULT_MALLOC_TRIM_INTERVAL_SECS
+    if not math.isfinite(parsed):
+        return _DEFAULT_MALLOC_TRIM_INTERVAL_SECS
+    return parsed
+
+
+def _parse_trim_min_completed() -> int:
+    raw = os.environ.get("SGLANG_MALLOC_TRIM_MIN_COMPLETED", "").strip()
+    if not raw:
+        return _DEFAULT_MALLOC_TRIM_MIN_COMPLETED
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_MALLOC_TRIM_MIN_COMPLETED
+
+
+def _stop_trimmer_weakref(ref: weakref.ReferenceType) -> None:
+    trimmer = ref()
+    if trimmer is not None:
+        trimmer.close(timeout=0.5)
+
+
+class _PeriodicMallocTrimmer:
+    """Off-loop throttled glibc heap trimmer backed by one daemon worker thread."""
+
+    def __init__(
+        self,
+        *,
+        interval_secs: Optional[float] = None,
+        min_completed: Optional[int] = None,
+        trim_fn: Optional[Callable[[int], int]] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        if interval_secs is None:
+            resolved_interval = _parse_trim_interval_secs()
+        else:
+            try:
+                resolved_interval = float(interval_secs)
+            except (TypeError, ValueError):
+                resolved_interval = _DEFAULT_MALLOC_TRIM_INTERVAL_SECS
+            if not math.isfinite(resolved_interval):
+                resolved_interval = _DEFAULT_MALLOC_TRIM_INTERVAL_SECS
+        self._interval_secs = resolved_interval
+        self._min_completed = (
+            _parse_trim_min_completed()
+            if min_completed is None
+            else max(1, int(min_completed))
+        )
+        self._trim_fn = _load_libc_malloc_trim() if trim_fn is None else trim_fn
+        self._clock = clock
+        self._completed_since_trim = 0
+        self._last_trim_ts = self._clock()
+        self.trim_count = 0
+        self._pid = os.getpid()
+        self._worker_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._trigger_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        if self._trim_fn is not None and self._interval_secs > 0.0:
+            self._ensure_worker_thread()
+            atexit.register(_stop_trimmer_weakref, weakref.ref(self))
+
+    def _ensure_worker_thread(self) -> None:
+        cur_pid = os.getpid()
+        if cur_pid != self._pid:
+            # Post-fork reset: child creates fresh synchronization primitives
+            # and a single worker thread without touching inherited locks.
+            self._pid = cur_pid
+            self._worker_lock = threading.Lock()
+            self._stop_event = threading.Event()
+            self._trigger_event = threading.Event()
+            self._worker_thread = None
+        if self._stop_event.is_set():
+            return
+        thread = self._worker_thread
+        if thread is not None and thread.is_alive():
+            return
+        with self._worker_lock:
+            if self._stop_event.is_set():
+                return
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                worker = threading.Thread(
+                    target=self._worker_loop,
+                    name="malloc_trim_worker",
+                    daemon=True,
+                )
+                worker.start()
+                self._worker_thread = worker
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._trigger_event.wait()
+            if self._stop_event.is_set():
+                break
+            self._trigger_event.clear()
+            trim_fn = self._trim_fn
+            if trim_fn is None:
+                continue
+            try:
+                trim_fn(0)
+                self.trim_count += 1
+            except Exception:
+                pass
+
+    def close(self, timeout: float = 1.0) -> None:
+        """Signal the background trim thread to stop cleanly."""
+        self._stop_event.set()
+        self._trigger_event.set()
+        thread = self._worker_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def on_requests_finished(self, count: int = 1) -> bool:
+        """Record completed requests and wake the off-loop trim thread at most once per interval."""
+        if (
+            count <= 0
+            or self._trim_fn is None
+            or self._interval_secs <= 0.0
+            or self._stop_event.is_set()
+        ):
+            return False
+        self._completed_since_trim += count
+        if self._completed_since_trim < self._min_completed:
+            return False
+        now = self._clock()
+        if (now - self._last_trim_ts) < self._interval_secs:
+            return False
+        self._last_trim_ts = now
+        self._completed_since_trim = 0
+        self._ensure_worker_thread()
+        if self._worker_thread is None:
+            return False
+        self._trigger_event.set()
+        return True
+
+
+def _normalize_pd_bootstrap_list(
+    raw_value: Any,
+    *,
+    batch_size: int,
+    parallel_sample_num: int,
+    field_name: str,
+) -> List[Any]:
+    """Expand a scalar or list PD routing field to one entry per expanded sample."""
+    total_samples = batch_size * parallel_sample_num
+    if raw_value is None:
+        return [None] * total_samples
+    if not isinstance(raw_value, list):
+        return [raw_value] * total_samples
+    if len(raw_value) == total_samples:
+        return list(raw_value)
+    if parallel_sample_num > 1 and len(raw_value) == batch_size:
+        return [item for item in raw_value for _ in range(parallel_sample_num)]
+    raise ValueError(
+        f"{field_name} length ({len(raw_value)}) must match total sample count "
+        f"({total_samples})."
+    )
+
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
+    _w16_ingest_phase1: bool = False
+    _w16_router_passthrough_enabled: bool = False
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -547,6 +753,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.skip_tokenizer_init = get_serving().skip_tokenizer_init
         self.preferred_sampling_params = get_serving().preferred_sampling_params
         self.crash_dump_folder = get_observability().crash_dump_folder
+        self._w16_ingest_phase1 = parse_w16_p_ingest_phase1_enabled()
+        self._w16_router_passthrough_enabled = can_use_w16d_router_passthrough(
+            enabled=self._w16_ingest_phase1,
+            num_dp_ranks=parallel.num_dp_ranks,
+            ep_join_mode=get_exec().moe.ep_join_mode,
+        )
 
         # Init model config
         self.init_model_config()
@@ -698,11 +910,47 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        if self._w16_ingest_phase1 and is_w16_router_passthrough_req(obj):
+            if (
+                self.tokenizer_ipc_name is not None
+                and self._w16_router_passthrough_enabled
+            ):
+                model_cfg = getattr(self, "model_config", None)
+                vocab_size = getattr(model_cfg, "vocab_size", None)
+                w16d_payload = try_encode_w16_data_only_req(
+                    obj, vocab_size=vocab_size
+                )
+                if w16d_payload is not None:
+                    self.send_to_scheduler.send_multipart(
+                        (W16_ROUTER_PASSTHROUGH_TAG, w16d_payload), copy=False
+                    )
+                    return
+            wire_obj = prepare_w16_wire_req(obj)
+            sock_send(self.send_to_scheduler, wire_obj)
+            return
         sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
+        if self._w16_ingest_phase1 and is_w16_router_passthrough_req(obj):
+            if (
+                self.tokenizer_ipc_name is not None
+                and self._w16_router_passthrough_enabled
+            ):
+                model_cfg = getattr(self, "model_config", None)
+                vocab_size = getattr(model_cfg, "vocab_size", None)
+                w16d_payload = try_encode_w16_data_only_req(
+                    obj, vocab_size=vocab_size
+                )
+                if w16d_payload is not None:
+                    await self.send_to_scheduler.send_multipart(
+                        (W16_ROUTER_PASSTHROUGH_TAG, w16d_payload), copy=False
+                    )
+                    return
+            wire_obj = prepare_w16_wire_req(obj)
+            await async_sock_send(self.send_to_scheduler, wire_obj)
+            return
         await async_sock_send(self.send_to_scheduler, obj)
 
     def init_running_status(self):
@@ -724,6 +972,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
+
+        # Throttled glibc arena trimmer for reclaiming freed large prompt buffers
+        self._heap_trimmer = _PeriodicMallocTrimmer()
 
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
@@ -810,6 +1061,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
+        # Set only on a multi-tokenizer worker, whose registry the router owns.
+        self.encoder_registry_ready: Optional[asyncio.Event] = None
+        self.epd_decode_meta_only = False
         if get_disagg().language_only:
             from sglang.srt.disaggregation.encoder.receiver import (
                 EncoderBootstrapServer,
@@ -820,16 +1074,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # list.  Pre-populated with static --encoder-urls so the legacy
             # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
+            if start_pd_bootstrap_service or not dsv41_sm90_on("epd"):
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
+            else:
+                # MultiTokenizerRouter binds the registration port and sends
+                # versioned snapshots over the result IPC.
+                self.encoder_registry_ready = asyncio.Event()
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 encode_urls=self.encoder_urls,
+            )
+            self.epd_decode_meta_only = epd_decode_uses_meta_only(
+                get_disagg(), self.mm_receiver
             )
 
     def init_metric_collector_watchdog(self):
@@ -892,6 +1154,84 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    def _validate_and_normalize_pd_batch_bootstrap(
+        self,
+        obj: GenerateReqInput,
+        *,
+        raw_bootstrap_room: Any,
+        raw_bootstrap_host: Any,
+        raw_bootstrap_port: Any,
+        raw_bootstrap_pair_key: Any,
+        raw_decode_tp_size: Any,
+    ) -> None:
+        """Ensure every expanded PD sample has its own distinct bootstrap_room."""
+        if self.disaggregation_mode == DisaggregationMode.NULL:
+            return
+        if obj.is_single:
+            return
+        batch_size = obj.batch_size
+        parallel_sample_num = getattr(obj, "parallel_sample_num", 1)
+        total_samples = batch_size * parallel_sample_num
+        if total_samples <= 1:
+            return
+        has_bootstrap_fields = (
+            raw_bootstrap_room is not None or raw_bootstrap_host is not None
+        )
+        if not has_bootstrap_fields:
+            if get_disagg().disaggregation_transfer_backend != "fake":
+                raise ValueError(
+                    f"PD batch/parallel sampling (total_samples={total_samples}) "
+                    "requires a list of distinct bootstrap_room IDs."
+                )
+            return
+        if not isinstance(raw_bootstrap_room, list):
+            raise ValueError(
+                f"PD batch/parallel sampling (total_samples={total_samples}) "
+                f"requires bootstrap_room to be a list of {total_samples} distinct room IDs, "
+                f"got {type(raw_bootstrap_room).__name__}."
+            )
+        if len(raw_bootstrap_room) != total_samples:
+            raise ValueError(
+                f"PD batch/parallel sampling requires {total_samples} bootstrap_room IDs "
+                f"(batch_size={batch_size}, n={parallel_sample_num}), "
+                f"got {len(raw_bootstrap_room)}."
+            )
+        if any(
+            isinstance(room, bool) or not isinstance(room, int)
+            for room in raw_bootstrap_room
+        ):
+            raise ValueError("bootstrap_room entries must be integers in PD mode.")
+        if len(set(raw_bootstrap_room)) != total_samples:
+            raise ValueError(
+                "bootstrap_room entries must be distinct for every sample in PD mode."
+            )
+        obj.bootstrap_room = list(raw_bootstrap_room)
+        obj.bootstrap_host = _normalize_pd_bootstrap_list(
+            raw_bootstrap_host,
+            batch_size=batch_size,
+            parallel_sample_num=parallel_sample_num,
+            field_name="bootstrap_host",
+        )
+        obj.bootstrap_port = _normalize_pd_bootstrap_list(
+            raw_bootstrap_port,
+            batch_size=batch_size,
+            parallel_sample_num=parallel_sample_num,
+            field_name="bootstrap_port",
+        )
+        obj.bootstrap_pair_key = _normalize_pd_bootstrap_list(
+            raw_bootstrap_pair_key,
+            batch_size=batch_size,
+            parallel_sample_num=parallel_sample_num,
+            field_name="bootstrap_pair_key",
+        )
+        obj.decode_tp_size = _normalize_pd_bootstrap_list(
+            raw_decode_tp_size,
+            batch_size=batch_size,
+            parallel_sample_num=parallel_sample_num,
+            field_name="decode_tp_size",
+        )
+        obj.__dict__.pop("_sub_obj_cache", None)
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -899,8 +1239,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
+        raw_bootstrap_room = getattr(obj, "bootstrap_room", None)
+        raw_bootstrap_host = getattr(obj, "bootstrap_host", None)
+        raw_bootstrap_port = getattr(obj, "bootstrap_port", None)
+        raw_bootstrap_pair_key = getattr(obj, "bootstrap_pair_key", None)
+        raw_decode_tp_size = getattr(obj, "decode_tp_size", None)
+
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if isinstance(obj, GenerateReqInput):
+            self._validate_and_normalize_pd_batch_bootstrap(
+                obj,
+                raw_bootstrap_room=raw_bootstrap_room,
+                raw_bootstrap_host=raw_bootstrap_host,
+                raw_bootstrap_port=raw_bootstrap_port,
+                raw_bootstrap_pair_key=raw_bootstrap_pair_key,
+                raw_decode_tp_size=raw_decode_tp_size,
+            )
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -923,6 +1278,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"routed_dp_rank={obj.routed_dp_rank} out of range [0, {num_dp_ranks})"
                 )
 
+        if (
+            isinstance(obj, GenerateReqInput)
+            and obj.disagg_prefill_dp_rank is not None
+            and (
+                isinstance(obj.disagg_prefill_dp_rank, bool)
+                or obj.disagg_prefill_dp_rank < 0
+            )
+        ):
+            raise ValueError(
+                f"disagg_prefill_dp_rank must be non-negative, got {obj.disagg_prefill_dp_rank}"
+            )
+
         self._init_req_state(obj, request)
         request_states = {
             rid: self.rid_to_state[rid]
@@ -930,6 +1297,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         }
         try:
             if get_disagg().language_only:
+                await self._wait_for_encoder_registry(obj)
                 self._handle_epd_disaggregation_encode_request(obj)
 
             # Log the request
@@ -1212,15 +1580,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 in ["zmq_to_scheduler", "mooncake"]
                 and not obj.need_wait_for_mm_inputs
             ):
-                # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                # to encoder (e.g., only one image), process locally like non-language_only mode
-                mm_inputs = await self.mm_processor.process_mm_data_async(
-                    image_data=obj.image_data,
-                    audio_data=obj.audio_data,
-                    input_text=mm_processor_input,
-                    request_obj=obj,
-                    max_req_input_len=self.max_req_input_len,
-                )
+                if self._epd_fetches_meta(obj) and self._epd_should_dispatch(obj):
+                    mm_inputs = await self._fetch_epd_decode_mm_inputs(
+                        obj, mm_processor_input
+                    )
+                if mm_inputs is None and not obj.need_wait_for_mm_inputs:
+                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                    # to encoder (e.g., only one image), process locally like non-language_only mode
+                    mm_inputs = await self.mm_processor.process_mm_data_async(
+                        image_data=obj.image_data,
+                        audio_data=obj.audio_data,
+                        input_text=mm_processor_input,
+                        request_obj=obj,
+                        max_req_input_len=self.max_req_input_len,
+                    )
 
             if mm_inputs and mm_inputs.input_ids is not None:
                 input_ids = mm_inputs.input_ids
@@ -1330,27 +1703,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
-        _max_req_len = self.context_len
-        input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
+        reserved_tokens = max(0, getattr(self, "num_reserved_tokens", 0) or 0)
+        _max_req_len = self.context_len - 1 if reserved_tokens > 0 else self.context_len
+        max_input_len = max(1, self.context_len - 1 - reserved_tokens)
+        worker_max_input_len = getattr(self, "max_req_input_len", None)
+        if worker_max_input_len is not None and worker_max_input_len > 0:
+            # Align with Scheduler's `len(origin_input_ids) >= max_req_input_len` check.
+            max_input_len = min(max_input_len, max(1, worker_max_input_len - 1))
+
+        raw_input_len = len(input_ids) if input_ids is not None else 0
+        input_token_num = raw_input_len + reserved_tokens
 
         # Validate input length
-        if input_token_num >= self.context_len:
-            if self.allow_auto_truncate:
+        if raw_input_len > max_input_len or input_token_num >= self.context_len:
+            if self.allow_auto_truncate and input_ids is not None:
                 logger.warning(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens). "
-                    "Truncating the input."
+                    f"The input ({raw_input_len} tokens, {reserved_tokens} reserved) "
+                    f"is longer than the model's allowed input length ({max_input_len} tokens, "
+                    f"context_len={self.context_len}). Truncating the input."
                 )
-                del input_ids[_max_req_len:]
-                input_token_num = len(input_ids)
+                del input_ids[max_input_len:]
+                raw_input_len = len(input_ids)
+                input_token_num = raw_input_len + reserved_tokens
             else:
                 raise ValueError(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens)."
+                    f"The input ({raw_input_len} tokens, {reserved_tokens} reserved) "
+                    f"is longer than the model's context length ({self.context_len} tokens, "
+                    f"max allowed input: {max_input_len} tokens)."
                 )
 
-        # Validate total tokens (input + max_new_tokens)
+        # Validate total tokens (input + reserved + max_new_tokens)
         max_new_tokens = obj.sampling_params.get("max_new_tokens")
         if (
             self.validate_total_tokens
@@ -1359,9 +1741,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             if self.allow_auto_truncate:
                 logger.warning(
-                    f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.context_len} tokens). "
-                    "Truncating max_new_tokens."
+                    f"Requested token count ({raw_input_len} input + {reserved_tokens} reserved "
+                    f"+ {max_new_tokens} new) exceeds the model's context length "
+                    f"({self.context_len} tokens). Truncating max_new_tokens."
                 )
                 obj.sampling_params["max_new_tokens"] = max(
                     0, _max_req_len - input_token_num
@@ -1371,7 +1753,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 error_msg = (
                     f"Requested token count exceeds the model's maximum context length "
                     f"of {self.context_len} tokens. You requested a total of {total_tokens} "
-                    f"tokens: {input_token_num} tokens from the input messages and "
+                    f"tokens: {raw_input_len} tokens from the input messages "
+                    f"({reserved_tokens} reserved) and "
                     f"{max_new_tokens} tokens for the completion. Please reduce the number "
                     f"of tokens in the input messages or the completion to fit within the limit."
                 )
@@ -1581,8 +1964,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
 
+            wire_input_text = input_text
+            if self._w16_ingest_phase1 and input_text:
+                disagg = get_disagg()
+                if can_strip_w16_tokenized_input_text(
+                    enabled=self._w16_ingest_phase1,
+                    obj=obj,
+                    tokenized_generate_req_type=self.tokenized_generate_req_type,
+                    disaggregation_mode=disagg.disaggregation_mode,
+                    disagg_language_only=disagg.language_only,
+                    disagg_encoder_urls=disagg.encoder_urls,
+                    is_multimodal=self.model_config.is_multimodal,
+                    is_audio_model=getattr(self.model_config, "is_audio_model", False),
+                    input_ids_arr=input_ids_arr,
+                    input_embeds=input_embeds,
+                    mm_inputs=mm_inputs,
+                    sampling_params=sampling_params,
+                    session_params=session_params,
+                    log_requests=self.request_logger.log_requests,
+                    dump_requests_folder=self.dump_requests_folder,
+                    crash_dump_folder=self.crash_dump_folder,
+                    enable_trace=self.enable_trace,
+                ):
+                    wire_input_text = ""
             tokenized_obj = self.tokenized_generate_req_type(
-                input_text=input_text,
+                input_text=wire_input_text,
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
                 sampling_params=sampling_params,
@@ -1599,6 +2005,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bootstrap_host=obj.bootstrap_host,
                 bootstrap_port=obj.bootstrap_port,
                 bootstrap_room=bootstrap_room,
+                bootstrap_pair_key=obj.bootstrap_pair_key,
+                decode_tp_size=obj.decode_tp_size,
                 lora_id=obj.lora_id,
                 lora_name=obj.lora_path,
                 input_embeds=input_embeds,
@@ -1620,6 +2028,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 routing_key=obj.routing_key,
                 token_type_ids=token_type_ids,
                 need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                encoder_req_id=obj.encoder_req_id,
                 num_items_assigned=obj.num_items_assigned,
                 multi_item_delimiter_indices=obj.multi_item_delimiter_indices,
                 token_indices_to_pool=obj.token_indices_to_pool,
@@ -1787,8 +2196,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             self._dispatch_to_scheduler(tokenized_obj)
-            self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
+            self._mark_states_dispatched([tokenized_obj.rid])
             dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
@@ -1799,15 +2208,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
 
-    def _mark_state_dispatched(self, rid: str):
-        """Record that *rid* reached the scheduler.
+    def _mark_state_dispatched(self, rid: str) -> bool:
+        """Record that *rid* reached the scheduler; return whether its abort was
+        already sent, which the scheduler dropped since *rid* had not arrived.
 
         Only dispatched requests are aborted (not discarded) by the
         handler-failure cleanup; see _release_req_states_on_failure.
         """
         state = self.rid_to_state.get(rid)
-        if state is not None:
-            state.dispatched = True
+        if state is None:
+            return False
+        state.dispatched = True
+        return state.abort_sent
+
+    def _mark_states_dispatched(self, rids: List[str]):
+        # Mark every delivered rid before any resend can raise, so the
+        # handler-failure cleanup aborts all of them instead of dropping some.
+        early_aborts = [
+            (rid, self.rid_to_state[rid])
+            for rid in rids
+            if self._mark_state_dispatched(rid)
+        ]
+        # Cleared first so the cleanup retries an abort a failed send left unsent.
+        for _, state in early_aborts:
+            state.abort_sent = False
+        for rid, state in early_aborts:
+            self._dispatch_to_scheduler(AbortReq(rid=rid))
+            state.abort_sent = True
 
     async def _send_batch_request(
         self,
@@ -1840,9 +2267,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
             self._dispatch_to_scheduler(batch_req)
-            for tokenized_obj in tokenized_objs:
-                self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
+            self._mark_states_dispatched(
+                [tokenized_obj.rid for tokenized_obj in tokenized_objs]
+            )
             for tokenized_obj, time_stat in zip(tokenized_objs, time_stats):
                 tokenized_obj.time_stats = time_stat
             set_time_batch(tokenized_objs, "set_api_server_dispatch_finish_time")
@@ -2121,34 +2549,141 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "many threads to send them one by one with parallel sampling (n > 1)."
                 )
 
+            parallel_sample_num = obj.parallel_sample_num
+            total_samples = batch_size * parallel_sample_num
+            is_pd_mode = self.disaggregation_mode != DisaggregationMode.NULL
+            bootstrap_rooms = getattr(obj, "bootstrap_room", None)
+            bootstrap_hosts = getattr(obj, "bootstrap_host", None)
+            bootstrap_ports = getattr(obj, "bootstrap_port", None)
+            bootstrap_pair_keys = getattr(obj, "bootstrap_pair_key", None)
+            decode_tp_sizes = getattr(obj, "decode_tp_size", None)
+
+            has_bootstrap_rooms = (
+                isinstance(bootstrap_rooms, list)
+                and any(r is not None for r in bootstrap_rooms)
+            ) or (bootstrap_rooms is not None and not isinstance(bootstrap_rooms, list))
+            has_bootstrap_hosts = (
+                isinstance(bootstrap_hosts, list)
+                and any(h is not None for h in bootstrap_hosts)
+            ) or (bootstrap_hosts is not None and not isinstance(bootstrap_hosts, list))
+            has_pd_bootstrap = is_pd_mode
+
+            sample_rooms: Optional[List[int]] = None
+            sample_hosts: Optional[List[Any]] = None
+            sample_ports: Optional[List[Any]] = None
+            sample_pair_keys: Optional[List[Any]] = None
+            sample_decode_tp_sizes: Optional[List[Any]] = None
+            if has_pd_bootstrap:
+                requires_explicit_rooms = (
+                    has_bootstrap_rooms
+                    or has_bootstrap_hosts
+                    or get_disagg().disaggregation_transfer_backend != "fake"
+                )
+                if requires_explicit_rooms:
+                    if not isinstance(bootstrap_rooms, list):
+                        raise ValueError(
+                            f"PD parallel sampling (total_samples={total_samples}) "
+                            "requires bootstrap_room to be a list of distinct room IDs."
+                        )
+                    if len(bootstrap_rooms) < total_samples:
+                        raise ValueError(
+                            f"PD parallel sampling requires {total_samples} bootstrap_room IDs, "
+                            f"got {len(bootstrap_rooms)}."
+                        )
+                    candidate_rooms = bootstrap_rooms[:total_samples]
+                    if any(
+                        isinstance(room, bool) or not isinstance(room, int)
+                        for room in candidate_rooms
+                    ):
+                        raise ValueError(
+                            "bootstrap_room entries must be integers in PD mode."
+                        )
+                    if len(set(candidate_rooms)) != total_samples:
+                        raise ValueError(
+                            "bootstrap_room entries must be distinct for every parallel "
+                            "sample in PD mode."
+                        )
+                    sample_rooms = list(candidate_rooms)
+                sample_hosts = (
+                    list(bootstrap_hosts[:total_samples])
+                    if isinstance(bootstrap_hosts, list)
+                    and len(bootstrap_hosts) >= total_samples
+                    else _normalize_pd_bootstrap_list(
+                        bootstrap_hosts,
+                        batch_size=batch_size,
+                        parallel_sample_num=parallel_sample_num,
+                        field_name="bootstrap_host",
+                    )
+                )
+                sample_ports = (
+                    list(bootstrap_ports[:total_samples])
+                    if isinstance(bootstrap_ports, list)
+                    and len(bootstrap_ports) >= total_samples
+                    else _normalize_pd_bootstrap_list(
+                        bootstrap_ports,
+                        batch_size=batch_size,
+                        parallel_sample_num=parallel_sample_num,
+                        field_name="bootstrap_port",
+                    )
+                )
+                if bootstrap_pair_keys is not None:
+                    sample_pair_keys = (
+                        list(bootstrap_pair_keys[:total_samples])
+                        if isinstance(bootstrap_pair_keys, list)
+                        and len(bootstrap_pair_keys) >= total_samples
+                        else _normalize_pd_bootstrap_list(
+                            bootstrap_pair_keys,
+                            batch_size=batch_size,
+                            parallel_sample_num=parallel_sample_num,
+                            field_name="bootstrap_pair_key",
+                        )
+                    )
+                if decode_tp_sizes is not None:
+                    sample_decode_tp_sizes = (
+                        list(decode_tp_sizes[:total_samples])
+                        if isinstance(decode_tp_sizes, list)
+                        and len(decode_tp_sizes) >= total_samples
+                        else _normalize_pd_bootstrap_list(
+                            decode_tp_sizes,
+                            batch_size=batch_size,
+                            parallel_sample_num=parallel_sample_num,
+                            field_name="decode_tp_size",
+                        )
+                    )
+
             # Tokenize all requests
             objs = [obj[i] for i in range(batch_size)]
             tokenized_objs = await asyncio.gather(
-                *(self._tokenize_one_request(obj) for obj in objs)
+                *(self._tokenize_one_request(sub_obj) for sub_obj in objs)
             )
 
-            # Cache the common prefix for parallel sampling
-            for i in range(batch_size):
-                tmp_obj = copy.copy(objs[i])
-                # Warmup borrows the samples' LoRA references; only samples release
-                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
-                tmp_obj.lora_path = None
-                tmp_obj.lora_id = None
-                tokenized_obj = copy.copy(tokenized_objs[i])
-                # Ensure independent mm_items so wrap_shm_features won't mutate the original
-                if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
-                    tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
-                    tokenized_obj.mm_inputs.mm_items = [
-                        copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
-                    ]
-                tokenized_obj.rid = tmp_obj.regenerate_rid()
-                tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
-                tokenized_obj.sampling_params.max_new_tokens = 0
-                tokenized_obj.stream = False
-                self._init_req_state(tmp_obj)
-                request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
-                await self._send_one_request(tokenized_obj)
-                await self._wait_one_response(tmp_obj, request).__anext__()
+            # Cache the common prefix for parallel sampling in non-PD mode only.
+            # In PD disaggregation mode a zero-token prewarm would consume the first
+            # bootstrap_room before the parallel samples execute.
+            if not has_pd_bootstrap:
+                for i in range(batch_size):
+                    tmp_obj = copy.copy(objs[i])
+                    # Warmup borrows the samples' LoRA references; only samples release
+                    # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
+                    tmp_obj.lora_path = None
+                    tmp_obj.lora_id = None
+                    tokenized_obj = copy.copy(tokenized_objs[i])
+                    # Ensure independent mm_items so wrap_shm_features won't mutate the original
+                    if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
+                        tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
+                        tokenized_obj.mm_inputs.mm_items = [
+                            copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
+                        ]
+                    tokenized_obj.rid = tmp_obj.regenerate_rid()
+                    tokenized_obj.sampling_params = copy.copy(
+                        tokenized_obj.sampling_params
+                    )
+                    tokenized_obj.sampling_params.max_new_tokens = 0
+                    tokenized_obj.stream = False
+                    self._init_req_state(tmp_obj)
+                    request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
+                    await self._send_one_request(tokenized_obj)
+                    await self._wait_one_response(tmp_obj, request).__anext__()
 
             # Retain initial states until all warmups succeed so errors can
             # release their LoRA references. Sampling requests take ownership below.
@@ -2160,9 +2695,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     initial_state.lora_released = True
                     initial_req_states[initial_rid] = initial_state
 
-            # Expand requests, assign new rids for them, and send them
+            # Expand requests, assign new rids (and distinct PD rooms), and send them
             for i in range(batch_size):
-                for _ in range(obj.parallel_sample_num):
+                for sample_idx in range(parallel_sample_num):
+                    flat_idx = i * parallel_sample_num + sample_idx
                     tmp_obj = copy.copy(objs[i])
                     tokenized_obj = copy.copy(tokenized_objs[i])
                     # Ensure independent mm_items so wrap_shm_features won't mutate the original
@@ -2171,6 +2707,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         tokenized_obj.mm_inputs.mm_items = [
                             copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
                         ]
+                    if has_pd_bootstrap:
+                        if sample_rooms is not None:
+                            sub_room = sample_rooms[flat_idx]
+                        elif get_disagg().disaggregation_transfer_backend == "fake":
+                            sub_room = self.fake_bootstrap_room_counter
+                            self.fake_bootstrap_room_counter += 1
+                        else:
+                            sub_room = None
+                        sub_host = (
+                            sample_hosts[flat_idx]
+                            if sample_hosts is not None
+                            else None
+                        )
+                        sub_port = (
+                            sample_ports[flat_idx]
+                            if sample_ports is not None
+                            else None
+                        )
+                        tmp_obj.bootstrap_room = sub_room
+                        tmp_obj.bootstrap_host = sub_host
+                        tmp_obj.bootstrap_port = sub_port
+                        tokenized_obj.bootstrap_room = sub_room
+                        tokenized_obj.bootstrap_host = sub_host
+                        tokenized_obj.bootstrap_port = sub_port
+                        if sample_pair_keys is not None:
+                            sub_pair_key = sample_pair_keys[flat_idx]
+                            tmp_obj.bootstrap_pair_key = sub_pair_key
+                            tokenized_obj.bootstrap_pair_key = sub_pair_key
+                        else:
+                            tmp_obj.bootstrap_pair_key = None
+                            tokenized_obj.bootstrap_pair_key = None
+                        if sample_decode_tp_sizes is not None:
+                            sub_decode_tp_size = sample_decode_tp_sizes[flat_idx]
+                            tmp_obj.decode_tp_size = sub_decode_tp_size
+                            tokenized_obj.decode_tp_size = sub_decode_tp_size
+                        else:
+                            tmp_obj.decode_tp_size = None
+                            tokenized_obj.decode_tp_size = None
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
@@ -2428,10 +3002,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Abort the request if the client is disconnected.
         async def abort_request():
             await asyncio.sleep(2)
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
-                    self.abort_request(rid)
+            owners = [obj] if obj.is_single else [obj[i] for i in range(len(obj.rid))]
+            for owner in owners:
+                state = self.rid_to_state.get(owner.rid)
+                # A finished stream's delayed cleanup can run after the client
+                # reused its rid: cancel only this handler's own request.
+                if state is not None and state.obj is owner:
+                    self.abort_request(owner.rid)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -2492,6 +3069,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        finished_in_batch = 0
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -2772,6 +3350,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
 
                 del self.rid_to_state[rid]
+                finished_in_batch += 1
 
                 self._release_lora_once(state)
 
@@ -2795,6 +3374,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():
             s.event.set()
+        if finished_in_batch > 0:
+            heap_trimmer = getattr(self, "_heap_trimmer", None)
+            if heap_trimmer is not None:
+                heap_trimmer.on_requests_finished(finished_in_batch)
 
     @staticmethod
     def _get_scheduler_first_token_time(
@@ -3872,9 +4455,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
+        if request_states:
+            heap_trimmer = getattr(self, "_heap_trimmer", None)
+            if heap_trimmer is not None:
+                heap_trimmer.on_requests_finished(len(request_states))
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
-        if error.rid in self.rid_to_state:
+        state = self.rid_to_state.get(error.rid)
+        # A reused rid's new request must not take its predecessor's error.
+        if state is not None and (
+            error.encoder_req_id is None
+            or error.encoder_req_id == state.obj.encoder_req_id
+        ):
             self._dispatch_to_scheduler(error)
 
     def _schedule_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
@@ -3907,37 +4499,94 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         return total_mm_items >= envs.SGLANG_ENCODER_DISPATCH_MIN_ITEMS.get()
 
+    def _epd_should_dispatch(self, obj: GenerateReqInput) -> bool:
+        if get_disagg().enable_adaptive_dispatch_to_encoder:
+            return self._should_dispatch_to_encoder(obj)
+        return True
+
+    def _epd_fetches_meta(self, obj: GenerateReqInput) -> bool:
+        return self.epd_decode_meta_only and epd_meta_covers_request(obj)
+
+    async def _fetch_epd_decode_mm_inputs(self, obj: GenerateReqInput, prompt):
+        """Rebuild decode mm_inputs from encoder metadata; when that fails,
+        dispatch the encode so the layout still comes from the encoder that
+        prefill used, never from tokenizer-local preprocessing."""
+        mm_inputs = await self.mm_receiver.fetch_mm_meta_inputs(
+            request_obj=obj,
+            mm_processor=self.mm_processor,
+            prompt=prompt,
+        )
+        if mm_inputs is None:
+            logger.warning(
+                "Encoder preprocess meta not available for %s, "
+                "dispatching the encode instead",
+                obj.rid,
+            )
+            self._dispatch_epd_encode(obj)
+        return mm_inputs
+
+    def _dispatch_epd_encode(self, obj: GenerateReqInput) -> None:
+        obj.need_wait_for_mm_inputs = True
+        if get_disagg().encoder_transfer_backend not in [
+            "zmq_to_scheduler",
+            "mooncake",
+        ]:
+            return
+        time_stats_json = None
+        if self.enable_trace:
+            state = self.rid_to_state.get(obj.rid)
+            if state is not None:
+                time_stats_json = state.time_stats.encode_json()
+
+        dispatch_ready = self.mm_receiver.send_encode_request(
+            obj,
+            time_stats_json=time_stats_json,
+            on_dispatch_error=self._schedule_encoder_dispatch_error,
+        )
+        if dispatch_ready is not None:
+            self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+        elif self.mm_receiver.dsv41_epd:
+            # No encoder is registered (none yet, or all evicted). A V4.1
+            # language-only server builds no vision tower: processing the
+            # images locally failed the scheduler and took the server down.
+            raise fastapi.HTTPException(
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                detail="No encoder is available for this multimodal request.",
+            )
+
+    async def _wait_for_encoder_registry(self, obj) -> None:
+        """A worker's first multimodal request waits for the router's first
+        encoder snapshot instead of reading an empty registry."""
+        if (
+            self.encoder_registry_ready is not None
+            and not self.encoder_registry_ready.is_set()
+            and isinstance(obj, GenerateReqInput)
+            and obj.contains_mm_input()
+            and self._epd_should_dispatch(obj)
+        ):
+            try:
+                await asyncio.wait_for(self.encoder_registry_ready.wait(), timeout=10)
+            except asyncio.TimeoutError as exc:
+                raise fastapi.HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail="The encoder registry has not reached this tokenizer worker.",
+                ) from exc
+
     def _handle_epd_disaggregation_encode_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ):
         """Handle EPD-disaggregation mode encoding request."""
         if isinstance(obj, GenerateReqInput) and obj.contains_mm_input():
-            # dispatch to encoder by default
-            should_dispatch = True
-            if get_disagg().enable_adaptive_dispatch_to_encoder:
-                should_dispatch = self._should_dispatch_to_encoder(obj)
+            should_dispatch = self._epd_should_dispatch(obj)
 
             # Set need_wait_for_mm_inputs flag based on whether we dispatch to encoder
             # This flag will be used in _tokenize_one_request to determine processing path
-            if should_dispatch:
-                obj.need_wait_for_mm_inputs = True
-                if get_disagg().encoder_transfer_backend in [
-                    "zmq_to_scheduler",
-                    "mooncake",
-                ]:
-                    time_stats_json = None
-                    if self.enable_trace:
-                        state = self.rid_to_state.get(obj.rid)
-                        if state is not None:
-                            time_stats_json = state.time_stats.encode_json()
-
-                    dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
-                        time_stats_json=time_stats_json,
-                        on_dispatch_error=self._schedule_encoder_dispatch_error,
-                    )
-                    if dispatch_ready is not None:
-                        self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+            if should_dispatch and self._epd_fetches_meta(obj):
+                # Decode fetches preprocess metadata in _tokenize_one_request
+                # and dispatches the encode there only if that fails.
+                obj.need_wait_for_mm_inputs = False
+            elif should_dispatch:
+                self._dispatch_epd_encode(obj)
             else:
                 obj.need_wait_for_mm_inputs = False
 

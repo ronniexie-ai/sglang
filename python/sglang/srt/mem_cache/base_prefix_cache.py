@@ -70,6 +70,9 @@ class MatchPrefixParams:
     # Mamba specific
     cow_mamba: bool = False
     req: Optional[Req] = None
+    # Admission only: the request's extend end before page alignment and logprob
+    # caps; internal rematches leave it unset.
+    swa_replay_end: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -90,6 +93,11 @@ class InsertParams:
     # SWA specific
     prev_prefix_len: int = 0
     swa_branching_seqlen: Optional[int] = None
+    # Absolute interval whose late-layer SWA rows bounded replay computed.
+    swa_replay_range: Optional[tuple[int, int]] = None
+    # True on intermediate sub-chunk checkpoints (up_to < req.extend_end), so
+    # SWA suppresses late-layer replay proof and defers post-branch tail eviction.
+    swa_subchunk: bool = False
 
     # General
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(
@@ -106,6 +114,13 @@ class InsertParams:
     # values belong to (stamped onto new tree nodes; None when sharding is
     # off). See UnifiedTreeNode.rotation_base.
     rotation_base: Optional[int] = None
+
+    # Optional anchored suffix insert (Wave 12 fast checkpoint): when set,
+    # UnifiedTreeCore starts walking from ``anchor_node_id`` at token offset
+    # ``anchor_prefix_len`` with ``value`` holding only the suffix
+    # ``[anchor_prefix_len, len(key))``.
+    anchor_node_id: Optional[Any] = None
+    anchor_prefix_len: int = 0
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)
