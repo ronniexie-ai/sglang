@@ -182,6 +182,78 @@ def select_candidate_block_ids(
     return top.indices.to(torch.int32).masked_fill_(~(top.values > -torch.inf), -1)
 
 
+def select_candidate_block_ids_from_block_max(
+    block_max: torch.Tensor,
+    compress_lens: Union[torch.Tensor, int],
+    topk_blocks: int,
+    block_size: int,
+    *,
+    bmax_block_size: int = 64,
+    logits: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """64x-reduced drop-in replacement for :func:`select_candidate_block_ids`
+    consuming precomputed ``block_max[rows, ceil(width / bmax_block_size)]``.
+
+    Bitwise identical to ``select_candidate_block_ids(logits, ...)`` across
+    non-aligned tails, empty rows, ties, ``±0.0``, ``-inf``, and ``NaN``
+    (under ``PropagateNan.ALL`` ``block_max``). Falls back cleanly to
+    ``select_candidate_block_ids(logits, ...)`` when ``block_size`` is not a
+    positive multiple of ``bmax_block_size``.
+    """
+    if block_size < bmax_block_size or (block_size % bmax_block_size != 0):
+        if logits is None:
+            raise ValueError(
+                f"block_size={block_size} is not a multiple of bmax_block_size={bmax_block_size} "
+                "and fallback logits were not supplied"
+            )
+        return select_candidate_block_ids(
+            logits, compress_lens, topk_blocks=topk_blocks, block_size=block_size
+        )
+    if block_size == bmax_block_size:
+        scores = block_max.clone()
+    else:
+        ratio = block_size // bmax_block_size
+        padding = -block_max.size(-1) % ratio
+        bm = (
+            F.pad(block_max, (0, padding), value=-torch.inf)
+            if padding
+            else block_max
+        )
+        scores = bm.unflatten(-1, (-1, ratio)).amax(dim=-1)
+        del bm
+    num_blocks = scores.size(-1)
+    if num_blocks == 0:
+        return torch.empty(
+            (*scores.shape[:-1], 0), dtype=torch.int32, device=scores.device
+        )
+    if isinstance(compress_lens, int):
+        last = (compress_lens - 1) // block_size
+        if 0 <= last < num_blocks:
+            scores[..., last] = torch.inf
+    elif scores.ndim == 2:
+        if scores.size(0) > 0:
+            # O(rows) scatter_ avoids [rows, num_blocks] bool mask allocation & stays graph-safe.
+            last_i64 = torch.div(
+                compress_lens.reshape(-1) - 1, block_size, rounding_mode="floor"
+            ).to(torch.int64)
+            valid = (last_i64 >= 0) & (last_i64 < num_blocks)
+            safe_idx = last_i64.clamp(0, num_blocks - 1)[:, None]
+            orig = scores.gather(1, safe_idx)
+            scores.scatter_(
+                1,
+                safe_idx,
+                torch.where(valid[:, None], torch.full_like(orig, torch.inf), orig),
+            )
+            del last_i64, valid, safe_idx, orig
+    else:
+        last = torch.div(compress_lens - 1, block_size, rounding_mode="floor")
+        scores = scores.masked_fill(
+            torch.arange(num_blocks, device=scores.device) == last, torch.inf
+        )
+    top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    return top.indices.to(torch.int32).masked_fill_(~(top.values > -torch.inf), -1)
+
+
 def topk_among_blocks(
     scores: torch.Tensor,
     lens: torch.Tensor,
