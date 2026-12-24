@@ -1,6 +1,6 @@
 # Qwen3.8 QSA packed-varlen decode for SM121
 
-This implementation was optimized by Codex and Kimi K3 agents through the
+This implementation provides optimized SM121 KDA QSA kernels through the
 Kernel Design Agents workflow, against an immutable replay of real decode
 tensors.
 
