@@ -258,6 +258,13 @@ def combine_topk_swa_indices(
     return combined_indices, combined_lens
 
 
+def _ensure_unit_stride_1d(t: torch.Tensor) -> torch.Tensor:
+    """Return a 1D contiguous unit-stride tensor (zero-copy when already contiguous)."""
+    if not t.is_contiguous() or (t.shape[0] > 1 and t.stride(0) != 1):
+        return t.contiguous()
+    return t
+
+
 def build_swa_token_ids(
     seq_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
@@ -266,6 +273,10 @@ def build_swa_token_ids(
     full_to_swa: torch.Tensor,
     swa_window: int,
     total_swa: int,
+    *,
+    swa_first_pos: Optional[torch.Tensor] = None,
+    swa_gather_lens: Optional[torch.Tensor] = None,
+    swa_offsets: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build a flat list of physical SWA-cache token IDs covering each
     request's positional union of every query's SWA window.
@@ -288,6 +299,9 @@ def build_swa_token_ids(
             SWA-cache id.
         swa_window: int. SWA window size.
         total_swa: Number of token IDs to allocate, computed from CPU lengths.
+        swa_first_pos: Optional precomputed (num_reqs,) int32 first seq pos.
+        swa_gather_lens: Optional precomputed (num_reqs,) int32 gather lengths.
+        swa_offsets: Optional precomputed (num_reqs+1,) int32 exclusive cumsum.
 
     Returns:
         swa_token_ids: (total_swa,) int32, flat physical SWA-cache token IDs.
@@ -304,15 +318,79 @@ def build_swa_token_ids(
     num_reqs = seq_lens.shape[0]
     device = seq_lens.device
 
-    swa_gather_lens = torch.minimum(seq_lens, extend_seq_lens + (swa_window - 1)).to(
-        torch.int32
-    )
-    swa_first_pos = (seq_lens - swa_gather_lens).to(torch.int32)
-    swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
-    swa_offsets[1:] = torch.cumsum(swa_gather_lens, dim=0).to(torch.int32)
+    if (
+        swa_first_pos is not None
+        and swa_gather_lens is not None
+        and swa_offsets is not None
+    ):
+        assert (
+            swa_first_pos.ndim == 1
+            and swa_first_pos.dtype == torch.int32
+            and swa_first_pos.shape == (num_reqs,)
+            and swa_first_pos.device == device
+        ), (
+            f"swa_first_pos must be 1D int32 ({num_reqs},) on {device}, got "
+            f"shape={swa_first_pos.shape} dtype={swa_first_pos.dtype} device={swa_first_pos.device}"
+        )
+        assert (
+            swa_gather_lens.ndim == 1
+            and swa_gather_lens.dtype == torch.int32
+            and swa_gather_lens.shape == (num_reqs,)
+            and swa_gather_lens.device == device
+        ), (
+            f"swa_gather_lens must be 1D int32 ({num_reqs},) on {device}, got "
+            f"shape={swa_gather_lens.shape} dtype={swa_gather_lens.dtype} device={swa_gather_lens.device}"
+        )
+        assert (
+            swa_offsets.ndim == 1
+            and swa_offsets.dtype == torch.int32
+            and swa_offsets.shape == (num_reqs + 1,)
+            and swa_offsets.device == device
+        ), (
+            f"swa_offsets must be 1D int32 ({num_reqs + 1},) on {device}, got "
+            f"shape={swa_offsets.shape} dtype={swa_offsets.dtype} device={swa_offsets.device}"
+        )
+        swa_first_pos = _ensure_unit_stride_1d(swa_first_pos)
+        swa_gather_lens = _ensure_unit_stride_1d(swa_gather_lens)
+        swa_offsets = _ensure_unit_stride_1d(swa_offsets)
+    elif (
+        swa_first_pos is not None
+        or swa_gather_lens is not None
+        or swa_offsets is not None
+    ):
+        raise ValueError(
+            "swa_first_pos, swa_gather_lens, and swa_offsets must all be provided or all omitted"
+        )
+    else:
+        swa_gather_lens = torch.minimum(
+            seq_lens, extend_seq_lens + (swa_window - 1)
+        ).to(torch.int32)
+        swa_first_pos = (seq_lens - swa_gather_lens).to(torch.int32)
+        swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+        swa_offsets[1:] = torch.cumsum(swa_gather_lens, dim=0).to(torch.int32)
     swa_token_ids = torch.empty(total_swa, dtype=torch.int32, device=device)
     if total_swa == 0:
         return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
+
+    assert (
+        req_pool_indices.ndim == 1
+        and req_pool_indices.shape == (num_reqs,)
+        and req_pool_indices.device == device
+    ), (
+        f"req_pool_indices must be 1D ({num_reqs},) on {device}, got "
+        f"shape={req_pool_indices.shape} device={req_pool_indices.device}"
+    )
+    req_pool_indices_k = _ensure_unit_stride_1d(req_pool_indices)
+    assert (
+        swa_first_pos.is_contiguous()
+        and (swa_first_pos.shape[0] <= 1 or swa_first_pos.stride(0) == 1)
+        and swa_gather_lens.is_contiguous()
+        and (swa_gather_lens.shape[0] <= 1 or swa_gather_lens.stride(0) == 1)
+        and swa_offsets.is_contiguous()
+        and (swa_offsets.shape[0] <= 1 or swa_offsets.stride(0) == 1)
+        and req_pool_indices_k.is_contiguous()
+        and (req_pool_indices_k.shape[0] <= 1 or req_pool_indices_k.stride(0) == 1)
+    ), "build_swa_token_ids requires unit-stride contiguous 1D metadata tensors"
 
     NUM_WORKERS = 128
     _build_swa_token_ids_kernel[(num_reqs, NUM_WORKERS)](
@@ -320,9 +398,202 @@ def build_swa_token_ids(
         swa_first_pos,
         swa_gather_lens,
         swa_offsets,
-        req_pool_indices,
+        req_pool_indices_k,
         req_to_token,
         req_to_token.stride(0),
         full_to_swa,
     )
     return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
+
+
+@triton.jit(
+    do_not_specialize=[
+        "page_table_stride",
+        "page_table_rows",
+        "page_table_cols",
+        "c_page_size",
+        "total_compressed",
+    ]
+)
+def _build_compressed_flat_ids_kernel(
+    out_ptr,
+    page_table_ptr,
+    page_table_stride,
+    page_table_rows,
+    page_table_cols,
+    lengths_ptr,
+    compressed_base_ptr,
+    first_q_per_req_ptr,
+    c_page_size,
+    total_compressed,
+    HAS_FIRST_Q: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    worker_id = tl.program_id(1)
+    num_workers = tl.num_programs(1)
+
+    length = tl.load(lengths_ptr + req_idx)
+    if length <= 0:
+        return
+    base = tl.load(compressed_base_ptr + req_idx).to(tl.int64)
+    if base < 0 or base >= total_compressed:
+        return
+    if HAS_FIRST_Q:
+        page_row = tl.load(first_q_per_req_ptr + req_idx).to(tl.int64)
+    else:
+        page_row = req_idx.to(tl.int64)
+    if page_row < 0 or page_row >= page_table_rows:
+        return
+
+    # Clamp effective span to remaining output capacity so a malformed
+    # lengths/compressed_base pair can never write past out[0..total_compressed).
+    rem_i32 = (total_compressed - base).to(tl.int32)
+    max_span = tl.minimum(length, rem_i32)
+    stride_n = num_workers * BLOCK_N
+    offs_base = tl.arange(0, BLOCK_N)
+    for pos in range(worker_id * BLOCK_N, max_span, stride_n):
+        offs = pos + offs_base
+        offs_i64 = offs.to(tl.int64)
+        page_idx = offs_i64 // c_page_size
+        in_bounds = (offs < max_span) & (page_idx < page_table_cols)
+        page_off = offs_i64 - page_idx * c_page_size
+        page = tl.load(
+            page_table_ptr + page_row * page_table_stride + page_idx,
+            mask=in_bounds,
+            other=0,
+        ).to(tl.int64)
+        flat_id = (page * c_page_size + page_off).to(tl.int32)
+        flat_id = tl.maximum(flat_id, 0)
+        tl.store(out_ptr + base + offs_i64, flat_id, mask=in_bounds)
+
+
+def build_compressed_flat_ids(
+    page_table: torch.Tensor,
+    lengths: torch.Tensor,
+    compressed_base: torch.Tensor,
+    c_page_size: int,
+    total_compressed: int,
+    *,
+    max_len: int,
+    first_q_per_req: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Build flat compressed physical token IDs for every request in one kernel.
+
+    Bitwise equivalent to expanding ``request_ids = repeat_interleave(range(B), lengths)``
+    and computing ``(page_table[row, pos // c_page_size] * c_page_size + pos % c_page_size).to(int32).clamp_min_(0)``.
+
+    Preconditions:
+    - ``page_table`` is 2D int32/int64; ``lengths`` and ``compressed_base`` are 1D int32
+      of equal length ``num_reqs`` on the same device as ``page_table``.
+    - ``first_q_per_req`` (if provided) is 1D int32/int64 of length ``num_reqs`` on the
+      same device; otherwise ``page_table.shape[0] >= num_reqs``.
+    - ``0 <= total_compressed <= 2**31 - 1`` and ``max_len <= page_table.shape[1] * c_page_size``.
+    - Non-contiguous 1D metadata views (e.g. ``[::2]`` slices) are materialized to
+      unit-stride contiguous buffers before launching the Triton kernel so
+      pointer arithmetic assumes unit stride safely.
+    """
+    assert c_page_size > 0, f"c_page_size must be > 0, got {c_page_size}"
+    assert total_compressed >= 0, f"total_compressed must be >= 0, got {total_compressed}"
+    assert page_table.ndim == 2, f"page_table must be 2D, got {page_table.ndim}D"
+    assert page_table.dtype in (torch.int32, torch.int64), (
+        f"page_table must be int32/int64, got {page_table.dtype}"
+    )
+    assert lengths.ndim == 1 and lengths.dtype == torch.int32, (
+        f"lengths must be 1D int32, got shape={lengths.shape} dtype={lengths.dtype}"
+    )
+    assert compressed_base.ndim == 1 and compressed_base.dtype == torch.int32, (
+        f"compressed_base must be 1D int32, got shape={compressed_base.shape} "
+        f"dtype={compressed_base.dtype}"
+    )
+    num_reqs = lengths.shape[0]
+    assert compressed_base.shape == (num_reqs,), (
+        f"compressed_base shape {compressed_base.shape} != ({num_reqs},)"
+    )
+    device = page_table.device
+    assert lengths.device == device and compressed_base.device == device, (
+        f"device mismatch: page_table={device}, lengths={lengths.device}, "
+        f"compressed_base={compressed_base.device}"
+    )
+    if first_q_per_req is not None:
+        assert first_q_per_req.ndim == 1 and first_q_per_req.shape == (num_reqs,), (
+            f"first_q_per_req must be 1D of len {num_reqs}, got {first_q_per_req.shape}"
+        )
+        assert first_q_per_req.dtype in (torch.int32, torch.int64), (
+            f"first_q_per_req must be int32/int64, got {first_q_per_req.dtype}"
+        )
+        assert first_q_per_req.device == device, (
+            f"device mismatch: page_table={device}, first_q_per_req={first_q_per_req.device}"
+        )
+    else:
+        assert num_reqs == 0 or page_table.shape[0] >= num_reqs, (
+            f"per-req page_table rows {page_table.shape[0]} < num_reqs {num_reqs}"
+        )
+    if total_compressed == 0 or num_reqs == 0 or max_len <= 0:
+        return torch.empty(0, dtype=torch.int32, device=device)
+
+    assert total_compressed <= (1 << 31) - 1, (
+        f"total_compressed {total_compressed} exceeds int32 output capacity"
+    )
+    assert max_len <= page_table.shape[1] * c_page_size, (
+        f"max_len {max_len} exceeds page_table capacity "
+        f"{page_table.shape[1] * c_page_size}"
+    )
+
+    if page_table.is_cuda and page_table.stride(1) == 1:
+        lengths_k = _ensure_unit_stride_1d(lengths)
+        compressed_base_k = _ensure_unit_stride_1d(compressed_base)
+        first_q_k = (
+            _ensure_unit_stride_1d(first_q_per_req)
+            if first_q_per_req is not None
+            else None
+        )
+        unit_ok = (
+            lengths_k.is_contiguous()
+            and compressed_base_k.is_contiguous()
+            and (lengths_k.shape[0] <= 1 or lengths_k.stride(0) == 1)
+            and (compressed_base_k.shape[0] <= 1 or compressed_base_k.stride(0) == 1)
+            and (
+                first_q_k is None
+                or (
+                    first_q_k.is_contiguous()
+                    and (first_q_k.shape[0] <= 1 or first_q_k.stride(0) == 1)
+                )
+            )
+        )
+        if unit_ok:
+            out = torch.empty(total_compressed, dtype=torch.int32, device=device)
+            block_n = 128
+            max_workers = 128 if num_reqs <= 64 else 16
+            num_workers = max(1, min(triton.cdiv(max_len, block_n), max_workers))
+            _build_compressed_flat_ids_kernel[(num_reqs, num_workers)](
+                out,
+                page_table,
+                page_table.stride(0),
+                page_table.shape[0],
+                page_table.shape[1],
+                lengths_k,
+                compressed_base_k,
+                first_q_k if first_q_k is not None else lengths_k,
+                c_page_size,
+                total_compressed,
+                HAS_FIRST_Q=first_q_k is not None,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+            return out
+
+    # Exact PyTorch fallback for CPU / non-unit-stride page tables.
+    request_ids = torch.repeat_interleave(
+        torch.arange(num_reqs, device=device),
+        lengths,
+        output_size=total_compressed,
+    )
+    positions = (
+        torch.arange(total_compressed, device=device) - compressed_base[request_ids]
+    )
+    page_rows = request_ids if first_q_per_req is None else first_q_per_req[request_ids]
+    pages = page_table[page_rows, positions // c_page_size]
+    flat_ids = (pages * c_page_size + positions % c_page_size).to(torch.int32)
+    flat_ids.clamp_min_(0)
+    return flat_ids
