@@ -6,7 +6,7 @@
  *   https://github.com/vllm-project/vllm/blob/a8c6ee9b787d273916206a29b77feebadb80c368/csrc/persistent_topk.cuh
  * 2:
  *   https://github.com/flashinfer-ai/flashinfer/blob/c2b4db2b1a84448d802f0e6ac445243312bd6a4c/include/flashinfer/topk.cuh
- * DarkSharpness never took a detailed look at these 2 implementation, but his claude code did.
+ * Optimized topk_v2 implementation variants.
  * So we add credit to the reference implementations.
  */
 #include <sgl_kernel/tensor.h>
@@ -584,8 +584,10 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
   using ClusterN = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<typename ClusterN::Smem> smem;
   const auto bx = blockIdx.x;
-  const auto num_cluster_items = params.global().num_cluster_items;
+  // The plan may come from the preceding kernel, and a PDL primary's stores are
+  // visible only after the dependency wait.
   device::PDLWaitPrimary<kPDL>();
+  const auto num_cluster_items = params.global().num_cluster_items;
   if (bx >= params.batch_size) return;
   device::PDLTriggerSecondary<kPDL>();
   auto idx = static_cast<int32_t>(num_cluster_items - 1 - bx);

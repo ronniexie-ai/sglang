@@ -62,6 +62,26 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="embeddings.pack_vision_span",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.embeddings.vision_span:pack_vision_span",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+for _op in ("fused_engram_gate_pack", "fused_engram_gate_apply"):
+    register_kernel(
+        KernelSpec(
+            op=f"embeddings.{_op}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.embeddings.engram_gate:{_op}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _op
+
 __all__ = []
 
 
