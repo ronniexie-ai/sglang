@@ -4,6 +4,9 @@ from typing import Any, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    fast_launch_active,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
@@ -12,6 +15,7 @@ from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
     DEEPGEMM_SCALE_UE8M0,
     ENABLE_JIT_DEEPGEMM,
 )
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +228,17 @@ def gemm_nt_f8f8bf16(
 ):
     m, k = lhs[0].shape
     n, _ = rhs[0].shape
+    if (
+        fast_launch_active()
+        and not _SANITY_CHECK
+        and not compile_utils._ENABLE_JIT_DEEPGEMM_PRECOMPILE
+    ):
+        if recipe is not None:
+            deep_gemm.fp8_gemm_nt(lhs, rhs, out, recipe=recipe)
+        else:
+            deep_gemm.fp8_gemm_nt(lhs, rhs, out)
+        return
+
     num_groups = 1
     kernel_type = (
         compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32
@@ -292,6 +307,14 @@ def tf32_hc_prenorm_gemm(
 ):
     if x.shape[0] == 0:
         return
+    if num_splits is not None and get_platform().is_sm90:
+        num_k_blocks = (x.shape[1] + 63) // 64
+        if num_k_blocks % num_splits:
+            # deepseek-ai/DeepGEMM#449: the SM90 kernel silently corrupts `out` here.
+            raise ValueError(
+                f"tf32_hc_prenorm_gemm: num_splits={num_splits} does not divide "
+                f"{num_k_blocks} K blocks, which gives wrong results on SM90"
+            )
     deep_gemm.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
 
 

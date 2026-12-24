@@ -32,6 +32,11 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
+from sglang.srt.layers.launch_slim import (
+    best_effort_stock_join as _best_effort_stock_join,
+    get_active_launch_slim as _get_active_launch_slim,
+    get_instance_lane as _get_launch_slim_lane,
+)
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
@@ -546,6 +551,61 @@ class C4IndexerBackendMixin:
         stream_q = alt_streams[0]
         stream_weights = alt_streams[1]
 
+        snap = _get_active_launch_slim()
+        if snap is not None:
+            lane = _get_launch_slim_lane(self, "_w17_idx_lane", snap)
+            if lane.try_acquire(snap.generation):
+                try:
+                    lane.fork(current_stream, (stream_q, stream_weights))
+                    self.forward_indexer_compressor(
+                        x=x,
+                        forward_batch=forward_batch,
+                        layer_id=c4_indexer.layer_id,
+                        compressor=c4_indexer.compressor,
+                    )
+                    with torch.cuda.stream(stream_weights):
+                        weights = c4_indexer.compute_weights(x, skip_scale=True)
+                        weights_ready = lane.record_event(
+                            stream_weights, slot="weights"
+                        )
+                    with torch.cuda.stream(stream_q):
+                        if q_lora_ready is not None:
+                            stream_q.wait_event(q_lora_ready)
+                        stream_q.wait_event(weights_ready)
+                        q, weights = c4_indexer.compute_q(q_lora, positions, weights)
+                    lane.wait_stream(current_stream, stream_q, slot="join")
+                except BaseException:
+                    # Innermost first: stream_weights -> stream_q onto current_stream
+                    lane.cleanup_on_error(current_stream, (stream_q, stream_weights))
+                    raise
+                finally:
+                    lane.release()
+                return q, weights
+            # Capture/reentrant/retired fallback when slim is active: stock events
+            # with exception-safe innermost-first cleanup.
+            try:
+                stream_q.wait_stream(current_stream)
+                stream_weights.wait_stream(current_stream)
+                self.forward_indexer_compressor(
+                    x=x,
+                    forward_batch=forward_batch,
+                    layer_id=c4_indexer.layer_id,
+                    compressor=c4_indexer.compressor,
+                )
+                with torch.cuda.stream(stream_weights):
+                    weights = c4_indexer.compute_weights(x, skip_scale=True)
+                    weights_ready = stream_weights.record_event()
+                with torch.cuda.stream(stream_q):
+                    if q_lora_ready is not None:
+                        stream_q.wait_event(q_lora_ready)
+                    stream_q.wait_event(weights_ready)
+                    q, weights = c4_indexer.compute_q(q_lora, positions, weights)
+                current_stream.wait_stream(stream_q)
+            except BaseException:
+                _best_effort_stock_join(current_stream, (stream_q, stream_weights))
+                raise
+            return q, weights
+
         stream_q.wait_stream(current_stream)
         stream_weights.wait_stream(current_stream)
 
@@ -604,7 +664,12 @@ class C4IndexerBackendMixin:
         forward_batch: ForwardBatch,
         indexer_metadata: PagedIndexerMetadata,
     ) -> bool:
-        if not envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.get():
+        snap = _get_active_launch_slim()
+        if not (
+            snap.dsv4_nonpaged_indexer
+            if snap is not None
+            else envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.get()
+        ):
             return False
         # This path calls CUDA DeepGEMM and assumes the CUDA FP8+FP32 packed
         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.

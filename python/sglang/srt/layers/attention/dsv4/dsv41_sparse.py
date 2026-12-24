@@ -6,6 +6,7 @@ share that storage.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -70,7 +71,39 @@ class RMSNorm(nn.Module):
         return (self.weight * x).to(dtype)
 
 
+def _w72_s1_host_break_slim_enabled() -> bool:
+    return os.getenv("SGLANG_OPT_W72_S1_HOST_BREAK_SLIM", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
+    if (
+        _w72_s1_host_break_slim_enabled()
+        and forward_batch.forward_mode.is_extend()
+        and not forward_batch.forward_mode.is_target_verify()
+        and forward_batch.req_pool_indices.shape[0] == 1
+    ):
+        extend_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if extend_cpu is not None and len(extend_cpu) == 1:
+            expected_len = int(extend_cpu[0])
+            out_len = expected_len if num_tokens is None else int(num_tokens)
+            if out_len == expected_len and out_len >= 0:
+                device = forward_batch.req_pool_indices.device
+                req_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+                capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+                if req_cpu is not None and len(req_cpu) == 1 and not capturing:
+                    return torch.full(
+                        (out_len,), int(req_cpu[0]), dtype=torch.int64, device=device
+                    )
+                return (
+                    forward_batch.req_pool_indices.to(torch.int64)
+                    .expand(out_len)
+                    .contiguous()
+                )
     req = forward_batch.req_pool_indices.to(torch.int64)
     if forward_batch.forward_mode.is_decode():
         return req
@@ -99,14 +132,25 @@ def rope_tail(
 
 
 def fused_low_ratio_compress_supported() -> bool:
-    """The fused c1 / c2 / index-K decode kernels need sm100+ on CUDA (they pack fp4
-    with `cvt.rn.satfinite.e2m1x2`) or gfx950 on ROCm; the answer also fixes the
-    ratio-2 weight layout (`wkv_gate`, or `wkv` plus `wgate`)."""
+    """The fused c1 / c2 / index-K kernels use hardware `cvt.rn.satfinite.e2m1x2`
+    on sm100+, bit-exact software RNE onto e2m1 on sm90 when
+    `SGLANG_DSV4_SM90_FUSED_COMPRESS` is enabled, or gfx950 on ROCm; the answer
+    also fixes the ratio-2 weight layout (`wkv_gate`, or `wkv` plus `wgate`)."""
     if not torch.cuda.is_available():
         return False
     if torch.version.hip is not None:
         return is_gfx95_supported()
-    return torch.cuda.get_device_capability()[0] >= 10
+    major = torch.cuda.get_device_capability()[0]
+    if major >= 10:
+        return True
+    if major == 9:
+        return os.getenv("SGLANG_DSV4_SM90_FUSED_COMPRESS", "1").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    return False
 
 
 class DeepseekV41Compressor(nn.Module):

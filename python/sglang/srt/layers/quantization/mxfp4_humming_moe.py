@@ -35,6 +35,12 @@ class Mxfp4HummingMoEMethod:
         from sglang.srt.layers.moe.moe_runner import MoeRunner
 
         self.runner = MoeRunner(MoeRunnerBackend.HUMMING, moe_runner_config)
+        if (
+            getattr(self.runner, "_fast_humming_fused_enabled", False)
+            and getattr(self.runner, "runner_core", None) is not None
+            and getattr(self.runner.runner_core, "layer", None) is None
+        ):
+            self.runner.runner_core.layer = layer
 
     def get_moe_runner_backend(self, layer):
         return self.runner.runner_backend

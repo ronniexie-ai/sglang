@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -265,6 +266,7 @@ class _DpGatheredBufferWrapper:
     _dp_max_padding: bool = False
     _global_num_tokens: Optional[List[int]] = None
     _global_num_tokens_gpu: Optional[torch.Tensor] = None
+    _dp_valid_num_tokens_gpu: Optional[torch.Tensor] = None
 
     @classmethod
     def set_metadata(cls, hidden_size: int, dtype: torch.dtype, device: torch.device):
@@ -287,6 +289,7 @@ class _DpGatheredBufferWrapper:
         cls._dp_max_padding = dp_max_padding
         cls._global_num_tokens = global_num_tokens
         cls._global_num_tokens_gpu = global_num_tokens_gpu
+        cls._dp_valid_num_tokens_gpu = None
 
     @classmethod
     def get_global_dp_buffer(cls, group: GroupCoordinator) -> torch.Tensor:
@@ -334,6 +337,16 @@ class _DpGatheredBufferWrapper:
         return cls._global_num_tokens_gpu
 
     @classmethod
+    def set_dp_valid_num_tokens_gpu(
+        cls, valid_num_tokens_gpu: Optional[torch.Tensor]
+    ) -> None:
+        cls._dp_valid_num_tokens_gpu = valid_num_tokens_gpu
+
+    @classmethod
+    def get_dp_valid_num_tokens_gpu(cls) -> Optional[torch.Tensor]:
+        return cls._dp_valid_num_tokens_gpu
+
+    @classmethod
     def get_dp_hidden_size(cls) -> int:
         return get_flags().dp.buffer_hidden_size
 
@@ -363,6 +376,36 @@ def set_dp_buffer_len(
         dp_max_padding,
         global_num_tokens,
         global_num_tokens_gpu,
+    )
+
+
+def set_dp_valid_num_tokens_gpu(valid_num_tokens_gpu: Optional[torch.Tensor]) -> None:
+    """Bind the live replay-updated per-DP-rank unpadded token counts tensor."""
+    _DpGatheredBufferWrapper.set_dp_valid_num_tokens_gpu(valid_num_tokens_gpu)
+
+
+def get_dp_valid_num_tokens_gpu() -> Optional[torch.Tensor]:
+    return _DpGatheredBufferWrapper.get_dp_valid_num_tokens_gpu()
+
+
+def h200_d1_dp8_pad_mask_enabled() -> bool:
+    """Opt-in switch for TP==DP>1, EP==1 CUDA-graph padded-row MoE ``-1`` masking.
+
+    Default ``0`` (OFF). Set ``SGLANG_OPT_H200_D1_DP8_PAD_MASK=1`` on D1
+    (primary target: TP8 + DP8 attention, EP=1, Humming INDEXED MoE, non-TBO,
+    non-PDMux; generic to any TP==DP>1) to mask DP MAX_LEN pad rows'
+    ``topk_ids`` to ``-1`` so ``moe_align_block_size(ignore_invalid_expert=True)``
+    skips padded rows completely while ``moe_fused_mul_sum`` masks out
+    routed ``down_output``/``topk_weights`` loads and writes ``0.0`` (or
+    ``shared`` output when fused) without polluting real rows.
+    """
+    raw = os.getenv("SGLANG_OPT_H200_D1_DP8_PAD_MASK", "0").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(
+        f"Invalid SGLANG_OPT_H200_D1_DP8_PAD_MASK={raw!r}: expected 0/1/true/false"
     )
 
 
@@ -713,6 +756,49 @@ def _dp_gather_via_all_reduce(
             global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
+def _nvlink_dp_comm():
+    """The TP group's custom all-reduce v2 when the DeepSeek-V4.1 decode role
+    carries the DP MoE gather / combine over its NVLink pull plane (one NVLink
+    clique, tp_size == attn_dp_size), else None. Rank-uniform."""
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
+    from sglang.srt.layers.moe.utils import is_tbo_enabled
+
+    if not (dsv41_sm90_on("decode") and dsv41_sm90_role() == "decode"):
+        return None
+    # TBO issues these collectives on its own comm stream, concurrently with the
+    # compute stream's all-reduces on the same pull-plane semaphores.
+    if torch.compiler.is_compiling() or world_dp_gather_enabled() or is_tbo_enabled():
+        return None
+    parallel = get_parallel()
+    if parallel.tp_size != parallel.attn_dp_size:
+        return None
+    ca_comm = parallel.tp_group.ca_comm
+    if not isinstance(ca_comm, CustomAllReduceV2) or ca_comm.disabled:
+        return None
+    return ca_comm
+
+
+def use_nvlink_dp_reduce_scatter() -> bool:
+    """Whether ``dp_reduce_scatter_tensor`` reduce-scatters a combine input shaped
+    like this forward's global DP buffer over NVLink. Rank-uniform (shape, dtype
+    and capture state only), so callers may skip the MoE all-reduce on it."""
+    ca_comm = _nvlink_dp_comm()
+    return ca_comm is not None and ca_comm.can_reduce_scatter_input(
+        numel=get_global_dp_buffer_len() * get_dp_hidden_size(), dtype=get_dp_dtype()
+    )
+
+
+def _try_nvlink_dp_all_gather(
+    global_tokens: torch.Tensor, local_tokens: torch.Tensor
+) -> bool:
+    # One kernel pulls every rank's rows over NVLink; bitwise the NCCL gather.
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None or not ca_comm.can_all_gather(local_tokens, global_tokens):
+        return False
+    ca_comm.all_gather(local_tokens, global_tokens)
+    return True
+
+
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
@@ -728,7 +814,7 @@ def _dp_gather_via_all_gather(
                 local_tokens,
                 group=torch.distributed.group.WORLD,
             )
-        else:
+        elif not _try_nvlink_dp_all_gather(global_tokens, local_tokens):
             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
@@ -830,22 +916,37 @@ def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
 
     Under dp-attention MAX_LEN padding the gathered MoE buffer is
     [num_dp_ranks * max_len, hidden] with rank r's real rows at
-    [r*max_len, r*max_len + global_num_tokens[r]); the pad rows carry stale
+    [r*max_len, r*max_len + valid_tokens[r]); the pad rows carry stale
     hidden values, run the router, and get dispatched into experts whose
     outputs are then discarded by the post-reorder scatter — pure wasted
     compute, and a masked-grouped-GEMM workspace blow-up when they collide
-    on the same top-k.  -1 is the drop sentinel both the triton fused_moe
-    (filter_expert) and the DeepGEMM EP preprocess honor.  Capture-safe:
-    per-batch state is read only from the replay-updated
-    global_num_tokens_gpu tensor.
+    on the same top-k.  -1 is the drop sentinel Humming (ignore_invalid_expert),
+    triton fused_moe (filter_expert), and DeepGEMM EP preprocess all honor.
+    Capture-safe: per-batch state is read only from the replay-updated
+    dp_valid_num_tokens_gpu (or global_num_tokens_gpu) tensor.
     """
-    counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
+    counts = _DpGatheredBufferWrapper.get_dp_valid_num_tokens_gpu()
     if counts is None:
+        counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
+    if counts is None:
+        return
+    if (
+        topk_ids.ndim != 2
+        or not topk_ids.is_contiguous()
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+    ):
         return
     max_len = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
     rows, topk = topk_ids.shape
-    if max_len <= 0 or rows != counts.shape[0] * max_len:
+    if max_len <= 0 or topk <= 0 or rows != counts.shape[0] * max_len:
         # Layout mismatch (e.g. non-DP or logits-path caller): do nothing.
+        return
+    if not topk_ids.is_cuda:
+        row_idx = torch.arange(rows, device=topk_ids.device, dtype=torch.int64)
+        rank_idx = row_idx // max_len
+        pos_idx = row_idx % max_len
+        valid = pos_idx < counts.to(device=topk_ids.device, dtype=torch.int64)[rank_idx]
+        topk_ids.masked_fill_(~valid.unsqueeze(1), -1)
         return
     _mask_dp_pad_topk_ids_kernel[(rows,)](
         topk_ids,
@@ -1137,7 +1238,13 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        # The reduce half of 2shot_pull (rank-ordered fp32 sum) over NVLink,
+        # bitwise the 2shot_pull all-reduce + slice; else NCCL.
+        ca_comm = _nvlink_dp_comm()
+        if ca_comm is not None and ca_comm.can_reduce_scatter(input, output):
+            ca_comm.reduce_scatter(input, output)
+        else:
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank
