@@ -70,15 +70,150 @@ def unpack_int_lists(buf: bytes, fmt: str) -> List[List[int]]:
     ]
 
 
+class _IgnoreCondUnlocked:
+    """Zero-NOP context manager suppressing RuntimeError from an idempotent
+    RLock-backed Condition release retry after an interrupted guard exit."""
+
+    __slots__ = ()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return exc_type is RuntimeError
+
+
+_IGNORE_COND_UNLOCKED = _IgnoreCondUnlocked()
+
+
+class _IgnoreNotifyFault:
+    """Zero-NOP context manager suppressing secondary notify faults on unwind."""
+
+    __slots__ = ()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return exc_type is not None
+
+
+_IGNORE_NOTIFY_FAULT = _IgnoreNotifyFault()
+
+
+class _SafeCondGuard:
+    """Exit-safe Condition lock guard resilient to line, return, AND C-return
+    (``c_return``) interruptions on RLock-backed Conditions without stranding
+    or double-releasing an outer re-entrant holder (P1-2).
+
+    Records the thread's C RLock recursion count via ``_recursion_count()``
+    before ``acquire()`` so both ``__exit__`` and ``_CondFallbackRelease``
+    release iff the current thread's recursion depth still exceeds
+    ``_entry_depth`` (100% immune to ``c_return`` after C ``acquire`` or C
+    ``release``, and returns 0 when another thread owns the lock).
+    """
+
+    __slots__ = ("_cond", "_depth_fn", "_entry_depth", "held")
+
+    def __init__(self, cond: threading.Condition):
+        self._cond = cond
+        self.held: list = []
+        base = getattr(cond, "_lock", cond)
+        rec_fn = getattr(base, "_recursion_count", None)
+        if callable(rec_fn):
+            self._depth_fn = rec_fn
+            self._entry_depth: int = rec_fn()
+        else:
+            self._depth_fn = self.held.__len__
+            self._entry_depth = 0
+
+    def __enter__(self):
+        self._entry_depth = self._depth_fn()
+        self.held.append(self._cond.acquire())
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._depth_fn() > self._entry_depth:
+            (self._cond.release(), self.held.clear())
+
+
+class _CondFallbackRelease:
+    __slots__ = ("_g",)
+
+    def __init__(self, guard: _SafeCondGuard):
+        self._g = guard
+
+    def __enter__(self):
+        return self._g
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._g._depth_fn() > self._g._entry_depth:
+            with _IGNORE_COND_UNLOCKED:
+                (self._g._cond.release(), self._g.held.clear())
+
+
+def _run_cond_locked(cond: threading.Condition, fn, *args):
+    g = _SafeCondGuard(cond)
+    with _CondFallbackRelease(g):
+        with g:
+            res = fn(*args)
+    return res
+
+
+class _QueuePublishTx:
+    """Zero-NOP atomic publication transaction for ``FastQueue._put_locked`` (P2-1)."""
+
+    __slots__ = ("_queue", "_item", "_ev", "_prev_len")
+
+    def __init__(self, queue: "FastQueue", item, ev):
+        self._queue = queue
+        self._item = item
+        self._ev = ev
+        self._prev_len = len(queue._buf)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            return
+        buf = self._queue._buf
+        if len(buf) > self._prev_len and buf[-1] is self._item:
+            if not getattr(self._ev, "is_published", False):
+                # Roll back uncommitted tail BEFORE releasing _cond so
+                # no consumer can ever observe an unpublished lease.
+                buf.pop()
+            else:
+                # Ownership already committed; preserve item and retry
+                # wake under _cond so a parked consumer NEVER stays asleep.
+                with _IGNORE_NOTIFY_FAULT:
+                    self._queue._cond.notify()
+
+
 class FastQueue:
     def __init__(self):
         self._buf = deque()
         self._cond = threading.Condition()
+        self._closed = False
 
     def put(self, item):
-        with self._cond:
+        ev = getattr(item, "indices_event", None)
+        mark = getattr(ev, "mark_published", None) if ev is not None else None
+        # Zero uncovered NOPs & exit-safe lock release even on guard/with-exit faults.
+        _run_cond_locked(self._cond, self._put_locked, item, ev, mark)
+
+    def _put_locked(self, item, ev, mark):
+        if getattr(self, "_closed", False) and item is not None:
+            return
+        if mark is None:
             self._buf.append(item)
             # wake up a thread of wait()
+            self._cond.notify()
+            return
+        with _QueuePublishTx(self, item, ev):
+            self._buf.append(item)
+            mark()
+            # wake up a thread of wait() inside the protected transaction
             self._cond.notify()
 
     def get(self):
@@ -87,6 +222,27 @@ class FastQueue:
             while not self._buf:
                 self._cond.wait()
             return self._buf.popleft()
+
+    def close_and_drain(self, *, live_consumers: int = 1):
+        """Atomically stop non-sentinel publications, detach pending tasks, and
+        preserve/insert a ``None`` stop sentinel per live consumer (P1-5)."""
+        with self._cond:
+            self._closed = True
+            detached = [item for item in self._buf if item is not None]
+            self._buf.clear()
+            for _ in range(max(0, live_consumers)):
+                self._buf.append(None)
+            self._cond.notify_all()
+            return detached
+
+    def ensure_stop_sentinel(self, *, min_sentinels: int = 1):
+        """Ensure at least ``min_sentinels`` stop tokens exist for live consumers."""
+        with self._cond:
+            self._closed = True
+            existing = sum(1 for item in self._buf if item is None)
+            for _ in range(max(0, min_sentinels - existing)):
+                self._buf.append(None)
+            self._cond.notify_all()
 
 
 class AuxDataCodec:

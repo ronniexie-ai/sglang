@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import random
 import time
 from collections import deque
@@ -78,6 +79,7 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
     NextBatchPlan,
@@ -99,6 +101,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
+    _release_overallocated_kv_indices,
     discard_kv_cache_backup,
     dsv4_needs_rebootstrap,
     kv_to_page_indices,
@@ -148,6 +151,141 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+# Monotonic dead-peer threshold after a prefill peer fails heartbeat checks.
+# Reaching this age without a drain ACK or confirmed peer restart triggers
+# active RDMA destination fencing before reclaiming quarantined KV pages.
+_LOST_PREFILL_KV_RECLAIM_DELAY_S = 300.0
+_QUARANTINE_ESCALATION_LOG_INTERVAL_S = 60.0
+_QUARANTINE_FENCE_RETRY_INITIAL_INTERVAL_S = 15.0
+_QUARANTINE_FENCE_RETRY_MAX_INTERVAL_S = 60.0
+_QUARANTINE_FENCE_RETRY_BACKOFF_FACTOR = 2.0
+
+# Periodic abort retry cadence while an entry remains quarantined awaiting
+# a missing drain acknowledgement from a live prefill peer.
+_QUARANTINE_ABORT_RESEND_INITIAL_INTERVAL_S = 10.0
+_QUARANTINE_ABORT_RESEND_MAX_INTERVAL_S = 15.0
+_QUARANTINE_ABORT_RESEND_BACKOFF_FACTOR = 1.5
+_MAX_RELEASE_RETRY_ATTEMPTS = 5
+
+# Per-rank state of a held release, MIN-reduced so one expired rank quarantines
+# the hold everywhere and recycling waits for every rank's drain.
+_HOLD_EXPIRED, _HOLD_PENDING, _HOLD_DRAINED = 0, 1, 2
+
+
+@dataclass
+class _QuarantineEntryState:
+    """Per-entry monotonic retry, fencing, and escalation state for quarantined holds."""
+
+    quarantined_at: float
+    last_resend_at: float
+    resend_interval: float = _QUARANTINE_ABORT_RESEND_INITIAL_INTERVAL_S
+    resend_count: int = 0
+    last_escalation_log_at: Optional[float] = None
+    escalated: bool = False
+    last_fence_attempt_at: Optional[float] = None
+    fence_retry_interval: float = _QUARANTINE_FENCE_RETRY_INITIAL_INTERVAL_S
+    fence_attempts: int = 0
+
+
+@dataclass
+class _ReleaseProgress:
+    """Tracks idempotent completion of each teardown step for a deferred release."""
+
+    staging_unregistered: bool = False
+    hisparse_finished: bool = False
+    host_backup_discarded: bool = False
+    kv_claim_checked: bool = False
+    kv_owned_len: Optional[int] = None
+    kv_protected_len: Optional[int] = None
+    kv_allocated_len: Optional[int] = None
+    kv_row_freed: bool = False
+    radix_unlocked: bool = False
+    overallocated_kv_freed: bool = False
+    radix_on_release_done: bool = False
+    req_to_token_freed: bool = False
+    kv_marked_released: bool = False
+    kv_released: bool = False
+    metadata_cleared: bool = False
+    metadata_freed: bool = False
+    abort_state_cleared: bool = False
+    receiver_cleared: bool = False
+    attempts: int = 0
+
+    def mark_kv_substeps_complete(self) -> None:
+        self.kv_claim_checked = True
+        self.kv_row_freed = True
+        self.radix_unlocked = True
+        self.overallocated_kv_freed = True
+        self.radix_on_release_done = True
+        self.req_to_token_freed = True
+        self.kv_marked_released = True
+
+    def mark_request_released(self) -> None:
+        self.hisparse_finished = True
+        self.host_backup_discarded = True
+        self.mark_kv_substeps_complete()
+        self.kv_released = True
+
+    def is_complete(self) -> bool:
+        return (
+            self.staging_unregistered
+            and self.kv_released
+            and self.metadata_cleared
+            and self.metadata_freed
+            and self.abort_state_cleared
+            and self.receiver_cleared
+        )
+
+    def pending_steps(self) -> Tuple[str, ...]:
+        steps: List[str] = []
+        if not self.staging_unregistered:
+            steps.append("staging_unregister")
+        if not self.kv_released:
+            if not self.hisparse_finished:
+                steps.append("hisparse_finish")
+            if not self.host_backup_discarded:
+                steps.append("host_backup_discard")
+            if not self.kv_row_freed:
+                steps.append("kv_row_free")
+            if not self.radix_unlocked:
+                steps.append("radix_unlock")
+            if not self.overallocated_kv_freed:
+                steps.append("overallocated_kv_free")
+            if not self.radix_on_release_done:
+                steps.append("radix_on_release")
+            if not self.req_to_token_freed:
+                steps.append("req_to_token_free")
+            if not self.kv_marked_released:
+                steps.append("kv_mark_released")
+        if not self.metadata_cleared:
+            steps.append("metadata_clear")
+        if not self.metadata_freed:
+            steps.append("metadata_free")
+        if not self.abort_state_cleared:
+            steps.append("abort_state_clear")
+        if not self.receiver_cleared:
+            steps.append("receiver_clear")
+        return tuple(steps)
+
+
+@dataclass
+class _TerminalFailedRelease:
+    """Explicit capacity-ownership ledger entry when bounded release retries exhaust."""
+
+    entry: Tuple[DecodeRequest, float, float, int, int]
+    room: int
+    rid: str
+    metadata_idx: int
+    outcome: str
+    progress: _ReleaseProgress
+    failure_count: int
+    last_error: str
+    failed_at: float
+
+    @property
+    def pending_steps(self) -> Tuple[str, ...]:
+        return self.progress.pending_steps()
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -384,6 +522,25 @@ class DecodeRequest:
         return self.req.priority
 
 
+def _is_w10_cuda_dsv41_decode_radix_active(
+    token_to_kv_pool: object, tree_cache: object
+) -> bool:
+    """True when opt-in CUDA DSV4.1 decode radix cache is active with relaxed SWA matching."""
+    if not envs.SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE.get():
+        return False
+    if not get_disagg().disaggregation_decode_enable_radix_cache:
+        return False
+    if not isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
+        return False
+    if getattr(token_to_kv_pool, "_unified_kv", False):
+        return False
+    components = getattr(tree_cache, "components", None)
+    if not isinstance(components, dict):
+        return False
+    swa_comp = components.get(ComponentType.SWA)
+    return swa_comp is not None and getattr(swa_comp, "gates_prefix_match", True) is False
+
+
 class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
     Store the requests that are preallocating.
@@ -455,6 +612,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if self._uses_aligned_dsv41_swa_tail():
+            self.transfer_queue.validate_w10_kv_manager_safety(self.kv_manager)
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
@@ -560,6 +719,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return self.token_to_kv_pool_allocator.full_available_size()
         return self.token_to_kv_pool_allocator.available_size()
 
+    def _uses_aligned_dsv41_swa_tail(self) -> bool:
+        """True when opt-in CUDA DSV4.1 decode radix cache relaxes SWA match gating,
+        so allocated SWA tail pages must match prefill's transferred window exactly."""
+        return _is_w10_cuda_dsv41_decode_radix_active(
+            self.token_to_kv_pool, getattr(self, "tree_cache", None)
+        )
+
     def _swa_tail_len(self, seq_len: int) -> int:
         if not self._uses_swa_tail_prealloc() or seq_len <= 0:
             return max(seq_len, 0)
@@ -569,7 +735,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return seq_len
 
         page_size = self.token_to_kv_pool_allocator.page_size
-        if get_disagg().disaggregation_decode_enable_radix_cache:
+        if (
+            get_disagg().disaggregation_decode_enable_radix_cache
+            and not self._uses_aligned_dsv41_swa_tail()
+        ):
             # Keep enough SWA before the page-aligned radix-cache insert
             # boundary for the cached key to contain a complete window.
             # `seq_len - 1` is the last committed position.
@@ -839,6 +1008,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             self.retracted_queue.append(req)
         else:
+            if is_rebootstrap:
+                # A recovery attempt waits under fresh deadlines (the waiting
+                # queue timeout reads wait_queue_entry_time); arrival and TTFT
+                # stay those of the original request.
+                req.time_stats.decode_prealloc_queue_entry_time = time.perf_counter()
+                req.time_stats.bootstrap_done_time = 0.0
+                req.time_stats.wait_queue_entry_time = 0.0
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )
@@ -2566,6 +2742,97 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # or timed out. Entries:
         # (decode_req, start_time, deadline, metadata_idx, required_acks).
         self._deferred_releases: List[Tuple[DecodeRequest, float, float, int, int]] = []
+        # DeepSeek-V4.1 PD: a hold whose drain timed out moves here instead of
+        # being released, since a lost prefill may still write its pages; same
+        # entry layout. See _resolve_releases_with_quarantine.
+        self.quarantine_timed_out_releases = dsv41_sm90_on("pd")
+        self._quarantined: Optional[
+            List[Tuple[DecodeRequest, float, float, int, int]]
+        ] = [] if self.quarantine_timed_out_releases else None
+        # Per-entry retry/backoff metadata keyed by id(decode_req) so the 5-tuple
+        # queue entry format stays unchanged for callers and cross-rank collectives.
+        self._quarantine_states: Dict[int, _QuarantineEntryState] = {}
+        self._quarantined_escalations: int = 0
+        # Per-peer fence retry backoff (last_attempt_at, retry_interval, attempts)
+        # so multiple quarantined rooms from one dead peer share one fence cadence.
+        self._peer_fence_backoff: Dict[str, Tuple[float, float, int]] = {}
+        # Rank-local bounded retries for releases whose teardown hit a transient
+        # error after all ranks already agreed to release the entry.
+        self._failed_release_retries: List[
+            Tuple[Tuple[DecodeRequest, float, float, int, int], str, _ReleaseProgress]
+        ] = []
+        # Explicit terminal ownership ledger for releases that exhausted bounded
+        # retries so unfinished KV or metadata resources remain observable.
+        self._terminal_failed_releases: List[_TerminalFailedRelease] = []
+        alloc = getattr(scheduler, "token_to_kv_pool_allocator", None)
+        kv_pool = (
+            alloc.get_kvcache()
+            if alloc is not None and hasattr(alloc, "get_kvcache")
+            else None
+        )
+        self._require_quarantined_deferred_release = (
+            _is_w10_cuda_dsv41_decode_radix_active(kv_pool, tree_cache)
+        )
+        if self._require_quarantined_deferred_release:
+            self._validate_w10_deferred_release_config()
+
+    def _validate_w10_deferred_release_config(self) -> None:
+        """Fail-closed check: W10 decode radix cache requires deferred release + PD quarantine."""
+        prefix = "SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE=1 rejected: "
+        if (
+            dsv41_sm90_on("pd") is not True
+            or self.quarantine_timed_out_releases is not True
+            or not isinstance(self._quarantined, list)
+        ):
+            raise ValueError(
+                prefix
+                + "requires DeepSeek-V4.1 SM90 PD timeout quarantine "
+                '(SGLANG_OPT_DSV41_SM90=1 without "pd" in SGLANG_OPT_DSV41_SM90_DISABLE)'
+            )
+        if self.enable_deferred_kv_release is not True:
+            raise ValueError(
+                prefix + "requires SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=1"
+            )
+        timeout = self.deferred_kv_release_timeout
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(
+                prefix
+                + f"requires positive finite deferred_kv_release_timeout (got {timeout!r})"
+            )
+
+    def validate_w10_kv_manager_safety(self, kv_manager: object) -> None:
+        """Verify the attached KV manager provides drain ACKs and PD quarantine tracking."""
+        self._validate_w10_deferred_release_config()
+        prefix = "SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE=1 rejected: "
+        if getattr(kv_manager, "supports_deferred_decode_kv_release", False) is not True:
+            raise ValueError(
+                prefix
+                + f"transfer backend {type(kv_manager).__name__} lacks deferred drain capability"
+            )
+        if getattr(kv_manager, "enable_deferred_decode_kv_release", False) is not True:
+            raise ValueError(
+                prefix + "kv_manager has enable_deferred_decode_kv_release disabled"
+            )
+        for attr in (
+            "is_abort_release_safe",
+            "clear_deferred_abort_state",
+            "register_deferred_abort_room",
+        ):
+            if not callable(getattr(kv_manager, attr, None)):
+                raise ValueError(
+                    prefix + f"kv_manager missing required drain hook {attr!r}"
+                )
+        if not isinstance(getattr(kv_manager, "prefill_lost_at", None), dict):
+            raise ValueError(
+                prefix
+                + "kv_manager missing prefill_lost_at tracker (PD quarantine inactive)"
+            )
+        self._require_quarantined_deferred_release = True
 
     def add(self, decode_req: DecodeRequest) -> None:
         self.queue.append(decode_req)
@@ -2598,9 +2865,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return False
 
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
+        idx = decode_req.metadata_buffer_index
+        if _is_fake_transfer(decode_req.req):
+            # No prefill writes a fake transfer's slot (health checks, warmup).
+            self.metadata_buffers.reset_for_fake_transfer(idx)
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
-        idx = decode_req.metadata_buffer_index
         if self.scheduler.kv_checksum_computer is not None:
             digest, signature = self.metadata_buffers.get_kv_checksum(idx)
             decode_req.req.expected_kv_checksum = (
@@ -2809,15 +3079,170 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         kv_manager._staging_handler = self.staging_handler
 
-    def _release_request(self, decode_req: DecodeRequest) -> None:
-        # HiSparse host pages are the transfer destination; free them with the KV.
-        if self.scheduler.enable_hisparse:
-            self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
-        if self.enable_host_receive:
-            discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
-            if decode_req.host_staged:
+    def _release_kv_cache_stepwise(
+        self, req: Req, progress: _ReleaseProgress
+    ) -> None:
+        """Release request KV resources one sub-step at a time so retries never double-free."""
+        if not progress.kv_claim_checked:
+            assert (not req.kv.holds_kv) == req.kv.is_kv_released
+            if not req.kv.holds_kv:
+                assert self.tree_cache.supports_mamba(), (
+                    "Only a mamba-capable tree cache allows freeing before alloc"
+                )
+                if req.kv.holds_mamba:
+                    self.tree_cache.req_to_token_pool.mamba_allocator.free(
+                        req.kv.mamba_pool_idx.unsqueeze(-1)
+                    )
+                    req.kv.mamba_pool_idx = None
+                progress.mark_kv_substeps_complete()
                 return
-        release_kv_cache(decode_req.req, self.tree_cache, checkpoint=False)
+            if self.tree_cache.claim_kv_row(req):
+                assert not req.kv.holds_kv
+                progress.mark_kv_substeps_complete()
+                return
+            progress.kv_owned_len = req.owned_kv_len()
+            progress.kv_protected_len = req.kv.cache_protected_len
+            progress.kv_allocated_len = req.kv.kv_allocated_len
+            progress.kv_claim_checked = True
+
+        owned_kv_len = progress.kv_owned_len
+        protected_len = progress.kv_protected_len
+        allocated_len = progress.kv_allocated_len
+        assert owned_kv_len is not None
+        assert protected_len is not None
+        assert allocated_len is not None
+
+        if not progress.kv_row_freed:
+            self.tree_cache.free_kv_row(req.kv, [(protected_len, owned_kv_len)])
+            progress.kv_row_freed = True
+
+        if not progress.radix_unlocked:
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
+            progress.radix_unlocked = True
+
+        if not progress.overallocated_kv_freed:
+            _release_overallocated_kv_indices(
+                req, owned_kv_len, allocated_len, self.tree_cache
+            )
+            progress.overallocated_kv_freed = True
+
+        if not progress.radix_on_release_done:
+            self.tree_cache.on_release(req, checkpointed=False)
+            progress.radix_on_release_done = True
+
+        if not progress.req_to_token_freed:
+            self.tree_cache.req_to_token_pool.free(req)
+            progress.req_to_token_freed = True
+
+        if not progress.kv_marked_released:
+            req.kv.mark_kv_released()
+            progress.kv_marked_released = True
+
+    def _release_request(
+        self,
+        decode_req: DecodeRequest,
+        progress: Optional[_ReleaseProgress] = None,
+    ) -> None:
+        if progress is None:
+            progress = _ReleaseProgress()
+        req = decode_req.req
+        # HiSparse host pages are the transfer destination; clear their mapping
+        # before releasing device KV so the page allocator never double-frees.
+        if not progress.hisparse_finished:
+            if getattr(self.scheduler, "enable_hisparse", False):
+                self.scheduler.hisparse_coordinator.request_finished(req)
+            progress.hisparse_finished = True
+
+        host_backup_exc: Optional[Exception] = None
+        if not progress.host_backup_discarded:
+            try:
+                if self.enable_host_receive:
+                    discard_kv_cache_backup(req, self.tree_cache, "host_pool")
+                progress.host_backup_discarded = True
+            except Exception as exc:
+                host_backup_exc = exc
+
+        if self.enable_host_receive and decode_req.host_staged:
+            progress.mark_kv_substeps_complete()
+            if host_backup_exc is not None:
+                raise host_backup_exc
+            progress.kv_released = True
+            return
+
+        kv_exc: Optional[Exception] = None
+        try:
+            self._release_kv_cache_stepwise(req, progress)
+        except Exception as exc:
+            kv_exc = exc
+
+        if host_backup_exc is not None:
+            raise host_backup_exc
+        if kv_exc is not None:
+            raise kv_exc
+        progress.kv_released = True
+
+    def _try_finish_first_handoff(self, decode_req: DecodeRequest) -> bool:
+        """Finish an initial length/terminal-token handoff without a decode batch.
+
+        Keep cache, host restore, grammar and diagnostic lifecycle on PREBUILT.
+        The attention-TP singleton gate also makes this rank-local decision safe
+        under DP attention; the ordinary MLP sync/idle scheduling still runs.
+        """
+        req = decode_req.req
+        if (
+            get_parallel().attn_tp_size != 1
+            or get_disagg().disaggregation_decode_enable_radix_cache
+            or self.scheduler.enable_decode_hicache
+            or self.scheduler.enable_hisparse
+            or self.enable_host_receive
+            or self.enable_staging
+            or self.scheduler.kv_checksum_computer is not None
+            or decode_req.is_rebootstrap
+            or req.is_retracted
+            or req.retracted_stain
+            or req.session is not None
+            or req.grammar is not None
+            or req.beam_group is not None
+            or req.return_hidden_states
+            or req.return_routed_experts
+            or req.return_indexer_topk
+            or len(req.output_ids) != 1
+            or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
+            or self.tree_cache.supports_mamba()
+        ):
+            return False
+        token = req.output_ids[0]
+        params = req.sampling_params
+        terminal_token = not params.ignore_eos and (
+            token in (params.stop_token_ids or ())
+            or token in (req.eos_token_ids or ())
+            or (
+                req.tokenizer is not None
+                and (
+                    token == req.tokenizer.eos_token_id
+                    or token in (req.tokenizer.additional_stop_token_ids or ())
+                )
+            )
+        )
+        if params.max_new_tokens != 1 and not terminal_token:
+            return False
+        # Canonical stop precedence, length clipping, and vocabulary checks.
+        req.update_finish_state()
+        if not req.finished():
+            return False
+        # Do not fabricate a GPU forward; these are the existing queue/fake-output
+        # stage timestamps used by the normal first-token completion path.
+        req.time_stats.set_forward_entry_time()
+        req.time_stats.set_decode_prebuilt_finish_time()
+        req.time_stats.set_quick_finish_time()
+        if self.scheduler.enable_overlap:
+            self.scheduler.schedule_stream.wait_stream(self.scheduler.forward_stream)
+        self._release_request(decode_req)
+        self.scheduler.output_streamer.stream_output([req], req.return_logprob)
+        # pop_transferred's common teardown frees metadata/staging slots exactly
+        # once. _commit_transfer_to_req already cleared the successful receiver.
+        return True
 
     def _is_host_destination(self, decode_req: DecodeRequest) -> bool:
         return self.enable_host_receive and decode_req.host_staged
@@ -2896,6 +3321,18 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self.enable_deferred_kv_release
                     and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
                 )
+                if getattr(self, "_require_quarantined_deferred_release", False) and not _is_fake_transfer(
+                    decode_req.req
+                ):
+                    if (
+                        deferrable is not True
+                        or self.quarantine_timed_out_releases is not True
+                        or not isinstance(self._quarantined, list)
+                    ):
+                        raise RuntimeError(
+                            "SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE=1 forbids immediate "
+                            "or non-quarantined release of failed transfers."
+                        )
                 if deferrable and not decode_req.kv_receiver.abort_notified:
                     # A failure decode did not initiate (prefill fault, transport
                     # error, hicache restore failure) can still have sibling-rank
@@ -2943,7 +3380,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self._record_transfer_failure(
                         decode_req.req.finished_reason.message
                     )
-                else:
+                elif not self._try_finish_first_handoff(decode_req):
                     transferred_reqs.append(decode_req.req)
             elif poll in [
                 KVPoll.Bootstrapping,
@@ -3015,24 +3452,205 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         )
 
-    def _do_release(self, decode_req: DecodeRequest, idx: int) -> None:
+    def _do_release(
+        self,
+        decode_req: DecodeRequest,
+        idx: int,
+        progress: Optional[_ReleaseProgress] = None,
+    ) -> None:
+        if progress is None:
+            progress = _ReleaseProgress()
         room = decode_req.req.bootstrap_room
-        if self.enable_staging and self.staging_handler.is_staging_room(room):
-            self.staging_handler.unregister_decode_req(room)
-        # release pre-allocated kv cache, but don't insert into the tree since it's failed
-        self._release_request(decode_req)
-        self.metadata_buffers.clear_slot(idx)
-        self.req_to_metadata_buffer_idx_allocator.free(idx)
-        if not self._is_host_destination(decode_req):
-            decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
-        decode_req.kv_receiver.clear()
-        decode_req.kv_receiver = None
+        first_exc: Optional[Exception] = None
+
+        if not progress.staging_unregistered:
+            try:
+                if self.enable_staging and self.staging_handler.is_staging_room(room):
+                    self.staging_handler.unregister_decode_req(room)
+                progress.staging_unregistered = True
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if not progress.kv_released:
+            try:
+                # Release pre-allocated kv cache, without inserting failed pages into the tree.
+                self._release_request(decode_req, progress=progress)
+                progress.mark_request_released()
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if not progress.metadata_cleared:
+            try:
+                self.metadata_buffers.clear_slot(idx)
+                progress.metadata_cleared = True
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if progress.metadata_cleared and not progress.metadata_freed:
+            try:
+                self.req_to_metadata_buffer_idx_allocator.free(idx)
+                progress.metadata_freed = True
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if not progress.abort_state_cleared:
+            try:
+                if not self._is_host_destination(decode_req):
+                    receiver = decode_req.kv_receiver
+                    if receiver is not None:
+                        receiver.kv_mgr.clear_deferred_abort_state(room)
+                progress.abort_state_cleared = True
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if not progress.receiver_cleared:
+            try:
+                receiver = decode_req.kv_receiver
+                if receiver is not None:
+                    receiver.clear()
+                progress.receiver_cleared = True
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+
+        if progress.abort_state_cleared and progress.receiver_cleared:
+            decode_req.kv_receiver = None
+
+        if first_exc is not None:
+            raise first_exc
 
     def has_pending_deferred_releases(self) -> bool:
-        return bool(self._deferred_releases)
+        return (
+            bool(self._deferred_releases)
+            or bool(self._quarantined)
+            or bool(self._failed_release_retries)
+            or bool(self._terminal_failed_releases)
+        )
 
     def num_pending_deferred_releases(self) -> int:
         return len(self._deferred_releases)
+
+    def num_quarantined_releases(self) -> int:
+        return len(self._quarantined) if self._quarantined is not None else 0
+
+    def num_failed_release_retries(self) -> int:
+        return len(self._failed_release_retries)
+
+    def num_terminal_failed_releases(self) -> int:
+        return len(self._terminal_failed_releases)
+
+    def terminal_failed_releases_snapshot(self) -> List[Dict[str, Any]]:
+        """Return an inspection snapshot of releases retained after exhausting retries."""
+        return [
+            {
+                "room": rec.room,
+                "rid": rec.rid,
+                "metadata_idx": rec.metadata_idx,
+                "outcome": rec.outcome,
+                "pending_steps": rec.pending_steps,
+                "failure_count": rec.failure_count,
+                "last_error": rec.last_error,
+                "failed_at": rec.failed_at,
+            }
+            for rec in self._terminal_failed_releases
+        ]
+
+    def num_quarantined_escalations(self) -> int:
+        return self._quarantined_escalations
+
+    def _record_terminal_failed_release(
+        self,
+        entry: Tuple[DecodeRequest, float, float, int, int],
+        outcome: str,
+        progress: _ReleaseProgress,
+        exc: BaseException,
+        now: float,
+    ) -> _TerminalFailedRelease:
+        decode_req, _, _, idx, _ = entry
+        record = _TerminalFailedRelease(
+            entry=entry,
+            room=decode_req.req.bootstrap_room,
+            rid=getattr(decode_req.req, "rid", ""),
+            metadata_idx=idx,
+            outcome=outcome,
+            progress=progress,
+            failure_count=progress.attempts,
+            last_error=f"{type(exc).__name__}: {exc}",
+            failed_at=now,
+        )
+        self._terminal_failed_releases.append(record)
+        return record
+
+    def _retry_failed_releases(self, now: float) -> None:
+        if not self._failed_release_retries:
+            return
+        pending = self._failed_release_retries
+        self._failed_release_retries = []
+        remaining = []
+        for entry, outcome, progress in pending:
+            decode_req, start_time, _, idx, _ = entry
+            room = decode_req.req.bootstrap_room
+            try:
+                self._do_release(decode_req, idx, progress=progress)
+            except Exception as exc:
+                progress.attempts += 1
+                if (
+                    not progress.is_complete()
+                    and progress.attempts < _MAX_RELEASE_RETRY_ATTEMPTS
+                ):
+                    logger.warning(
+                        "Deferred KV release retry %d/%d failed for room %s "
+                        "(pending_steps=%s); keeping for bounded retry.",
+                        progress.attempts,
+                        _MAX_RELEASE_RETRY_ATTEMPTS,
+                        room,
+                        progress.pending_steps(),
+                        exc_info=True,
+                    )
+                    remaining.append((entry, outcome, progress))
+                else:
+                    self._quarantine_states.pop(id(decode_req), None)
+                    if not progress.is_complete():
+                        rec = self._record_terminal_failed_release(
+                            entry, outcome, progress, exc, now
+                        )
+                        logger.error(
+                            "Exhausted deferred KV release retries (%d/%d) for room %s "
+                            "(rid=%s, pending_steps=%s, terminal_failed_releases=%d); "
+                            "retaining entry in terminal failed release ledger for recovery.",
+                            rec.failure_count,
+                            _MAX_RELEASE_RETRY_ATTEMPTS,
+                            rec.room,
+                            rec.rid,
+                            rec.pending_steps,
+                            len(self._terminal_failed_releases),
+                            exc_info=True,
+                        )
+                    else:
+                        logger.error(
+                            "Deferred KV release reported error after completing all steps "
+                            "for room %s (attempts=%d).",
+                            room,
+                            progress.attempts,
+                            exc_info=True,
+                        )
+                    self._observe_deferred_kv_release(
+                        duration_seconds=max(0.0, now - start_time),
+                        outcome="error",
+                    )
+            else:
+                self._quarantine_states.pop(id(decode_req), None)
+                self._observe_deferred_kv_release(
+                    duration_seconds=max(0.0, now - start_time),
+                    outcome=outcome,
+                )
+        if remaining:
+            self._failed_release_retries = remaining + self._failed_release_retries
 
     def _observe_deferred_kv_release(
         self, duration_seconds: float, outcome: str
@@ -3045,9 +3663,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers; device destinations may also time out."""
-        if not self._deferred_releases:
+        if getattr(self, "_require_quarantined_deferred_release", False) and (
+            self.quarantine_timed_out_releases is not True
+            or not isinstance(self._quarantined, list)
+        ):
+            raise RuntimeError(
+                "SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE=1 requires quarantined "
+                "timeout handling for deferred KV releases."
+            )
+        if self.quarantine_timed_out_releases:
+            self._resolve_releases_with_quarantine()
             return
         now = time.monotonic()
+        self._retry_failed_releases(now)
+        if not self._deferred_releases:
+            return
         drained = []
         ready = []
         for decode_req, _, deadline, _, required_acks in self._deferred_releases:
@@ -3072,46 +3702,521 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         still_held = []
         to_release = []
         for entry, is_ready, is_drained in zip(self._deferred_releases, ready, drained):
-            decode_req, start_time, _, idx, _ = entry
             if is_ready:
-                to_release.append(
-                    (
-                        decode_req,
-                        start_time,
-                        idx,
-                        decode_req.req.bootstrap_room,
-                        is_drained,
-                    )
-                )
+                to_release.append((entry, "drained" if is_drained else "timeout"))
             else:
                 still_held.append(entry)
-        # Commit the survivors before releasing so a _do_release exception can't
-        # leave a released entry in the list (double-free / None receiver on retry).
-        self._deferred_releases = still_held
-        for decode_req, start_time, idx, room, drained in to_release:
-            if not drained:
-                logger.warning(
-                    f"Deferred KV release for room {room} timed out after "
-                    f"{self.deferred_kv_release_timeout}s without a full drain "
-                    f"ack from prefill; releasing anyway."
+        released_count = 0
+        try:
+            for entry, outcome in to_release:
+                if outcome == "timeout":
+                    room = entry[0].req.bootstrap_room
+                    logger.warning(
+                        f"Deferred KV release for room {room} timed out after "
+                        f"{self.deferred_kv_release_timeout}s without a full drain "
+                        f"ack from prefill; releasing anyway."
+                    )
+                self._release_held(entry, now=now, outcome=outcome)
+                released_count += 1
+        finally:
+            for entry, outcome in to_release[released_count:]:
+                self._failed_release_retries.append(
+                    (entry, outcome, _ReleaseProgress())
                 )
-            outcome = "drained" if drained else "timeout"
-            try:
-                self._do_release(decode_req, idx)
-            except Exception:
-                # Isolate a failed release so the rest still run; entry already dropped.
-                logger.exception(f"Deferred KV release failed for room {room}")
-                outcome = "error"
-            self._observe_deferred_kv_release(
-                duration_seconds=max(0.0, now - start_time),
-                outcome=outcome,
+            self._deferred_releases = still_held
+
+    def _resolve_releases_with_quarantine(self) -> None:
+        """resolve_deferred_releases, except that a device hold whose drain timed
+        out is quarantined, not released: its prefill may be lost or partitioned
+        while remote RDMA writes remain in flight. A quarantined hold is
+        reclaimed only on a late drain ACK, confirmed peer restart, or verified
+        RDMA destination fence."""
+        now = time.monotonic()
+        self._retry_failed_releases(now)
+        if not self._deferred_releases and not self._quarantined:
+            return
+        wall_now = time.time()
+        held, quarantined = self._deferred_releases, self._quarantined
+        states = [self._held_release_state(entry, now) for entry in held] + [
+            _HOLD_DRAINED
+            if self._quarantine_reclaimable(entry, now, wall_now=wall_now)
+            else _HOLD_PENDING
+            for entry in quarantined
+        ]
+        # Acks, deadlines and fence states are rank-local; the reduced states
+        # keep admission and later collective shapes identical on every rank.
+        states = all_reduce_flags(
+            flags=states, group=self.gloo_group, op=torch.distributed.ReduceOp.MIN
+        )
+        to_release, still_held, newly_quarantined, still_quarantined = [], [], [], []
+        for entry, state in zip(held, states[: len(held)]):
+            if state == _HOLD_DRAINED:
+                to_release.append((entry, "drained"))
+            elif state == _HOLD_EXPIRED:
+                newly_quarantined.append(entry)
+            else:
+                still_held.append(entry)
+        for entry, state in zip(quarantined, states[len(held) :]):
+            if state == _HOLD_DRAINED:
+                to_release.append((entry, "reclaimed"))
+            else:
+                still_quarantined.append(entry)
+        quarantined_count = 0
+        released_count = 0
+        try:
+            for entry in newly_quarantined:
+                self._quarantine(entry, now=now)
+                quarantined_count += 1
+            self._maybe_resend_quarantined_aborts(still_quarantined, now)
+            for entry, outcome in to_release:
+                self._release_held(entry, now=now, outcome=outcome)
+                released_count += 1
+        finally:
+            for entry in newly_quarantined[quarantined_count:]:
+                self._quarantine_states.setdefault(
+                    id(entry[0]),
+                    _QuarantineEntryState(quarantined_at=now, last_resend_at=now),
+                )
+            for entry, outcome in to_release[released_count:]:
+                self._failed_release_retries.append(
+                    (entry, outcome, _ReleaseProgress())
+                )
+            self._deferred_releases = still_held
+            self._quarantined = still_quarantined + newly_quarantined
+
+    def _held_release_state(self, entry, now: float) -> int:
+        decode_req, _, deadline, _, required_acks = entry
+        if self._is_host_destination(decode_req):
+            drained = decode_req.kv_receiver.is_abort_release_safe()
+            # A host destination owns its drain tracking and never expires.
+            return _HOLD_DRAINED if drained else _HOLD_PENDING
+        if decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
+            decode_req.req.bootstrap_room, required_acks
+        ):
+            return _HOLD_DRAINED
+        return _HOLD_EXPIRED if now >= deadline else _HOLD_PENDING
+
+    def _maybe_log_quarantine_escalation(
+        self, decode_req: DecodeRequest, now: float, reason: str
+    ) -> None:
+        state = self._quarantine_states.get(id(decode_req))
+        if state is None:
+            state = _QuarantineEntryState(quarantined_at=now, last_resend_at=now)
+            self._quarantine_states[id(decode_req)] = state
+        if not state.escalated:
+            state.escalated = True
+            self._quarantined_escalations += 1
+        if (
+            state.last_escalation_log_at is None
+            or now - state.last_escalation_log_at
+            >= _QUARANTINE_ESCALATION_LOG_INTERVAL_S
+        ):
+            state.last_escalation_log_at = now
+            logger.error(
+                "Holding quarantined KV pages for room %s out of reuse "
+                "(held=%.1fs, quarantined=%d): %s. "
+                "Pages will not be recycled until drain ACK, confirmed peer "
+                "restart, or RDMA destination fence.",
+                decode_req.req.bootstrap_room,
+                max(0.0, now - state.quarantined_at),
+                self.num_quarantined_releases(),
+                reason,
             )
+
+    def _attempt_quarantine_rdma_fence(
+        self,
+        decode_req: DecodeRequest,
+        receiver,
+        kv_mgr,
+        now: float,
+    ) -> bool:
+        """Actively fence RDMA destinations for a dead peer before reclaiming KV."""
+        state = self._quarantine_states.get(id(decode_req))
+        if state is None:
+            state = _QuarantineEntryState(quarantined_at=now, last_resend_at=now)
+            self._quarantine_states[id(decode_req)] = state
+
+        peer_addr = getattr(receiver, "bootstrap_addr", None)
+        has_unrelated_live_transfers = any(
+            not self._is_host_destination(active_req)
+            and active_req.kv_receiver is not None
+            and getattr(active_req.kv_receiver, "bootstrap_addr", None) != peer_addr
+            for active_req in self.queue
+        )
+        if has_unrelated_live_transfers:
+            self._maybe_log_quarantine_escalation(
+                decode_req=decode_req,
+                now=now,
+                reason=(
+                    f"prefill {peer_addr} exceeded "
+                    f"{_LOST_PREFILL_KV_RECLAIM_DELAY_S:.0f}s heartbeat loss; "
+                    "deferring RDMA destination fence while unrelated transfers are active"
+                ),
+            )
+            return False
+
+        peer_key = peer_addr or ""
+        peer_backoff = self._peer_fence_backoff.get(peer_key)
+        if peer_backoff is not None:
+            peer_last_at, peer_interval, peer_attempts = peer_backoff
+            if (now - peer_last_at) < peer_interval:
+                retry_in = max(0.0, peer_interval - (now - peer_last_at))
+                self._maybe_log_quarantine_escalation(
+                    decode_req=decode_req,
+                    now=now,
+                    reason=(
+                        f"prefill {peer_addr} RDMA destination fence backing off "
+                        f"(attempt={peer_attempts}, retry_in={retry_in:.1f}s)"
+                    ),
+                )
+                return False
+
+        if (
+            state.last_fence_attempt_at is not None
+            and (now - state.last_fence_attempt_at) < state.fence_retry_interval
+        ):
+            retry_in = max(
+                0.0, state.fence_retry_interval - (now - state.last_fence_attempt_at)
+            )
+            self._maybe_log_quarantine_escalation(
+                decode_req=decode_req,
+                now=now,
+                reason=(
+                    f"prefill {peer_addr} RDMA destination fence backing off "
+                    f"(attempt={state.fence_attempts}, retry_in={retry_in:.1f}s)"
+                ),
+            )
+            return False
+
+        receiver_fence_fn = getattr(receiver, "fence_rdma_destinations", None)
+        mgr_fence_fn = getattr(kv_mgr, "fence_rdma_destinations", None)
+        if not callable(receiver_fence_fn) and not callable(mgr_fence_fn):
+            self._maybe_log_quarantine_escalation(
+                decode_req=decode_req,
+                now=now,
+                reason=(
+                    f"prefill {peer_addr} exceeded "
+                    f"{_LOST_PREFILL_KV_RECLAIM_DELAY_S:.0f}s heartbeat loss "
+                    "and transport manager exposes no RDMA destination fence"
+                ),
+            )
+            return False
+
+        fenced = False
+        fence_err: Optional[str] = None
+        try:
+            if callable(receiver_fence_fn):
+                fenced = bool(receiver_fence_fn())
+            else:
+                try:
+                    fenced = bool(mgr_fence_fn(bootstrap_addr=peer_addr))
+                except TypeError:
+                    fenced = bool(mgr_fence_fn())
+        except Exception as exc:
+            fence_err = f"{type(exc).__name__}: {exc}"
+            logger.exception(
+                "Active RDMA destination fence raised for quarantined room %s (peer=%s)",
+                decode_req.req.bootstrap_room,
+                peer_addr,
+            )
+            fenced = False
+
+        if fenced:
+            is_fenced_fn = getattr(kv_mgr, "is_quarantine_writer_fenced", None)
+            if callable(is_fenced_fn) and not is_fenced_fn(receiver):
+                fenced = False
+                fence_err = "fence call returned True without advancing fence state"
+
+        if fenced:
+            self._peer_fence_backoff.pop(peer_key, None)
+            logger.warning(
+                "Fenced RDMA destinations for dead prefill %s after %.1fs heartbeat "
+                "loss; reclaiming quarantined KV for room %s.",
+                peer_addr,
+                _LOST_PREFILL_KV_RECLAIM_DELAY_S,
+                decode_req.req.bootstrap_room,
+            )
+            return True
+
+        state.last_fence_attempt_at = now
+        if state.fence_attempts > 0:
+            state.fence_retry_interval = min(
+                state.fence_retry_interval * _QUARANTINE_FENCE_RETRY_BACKOFF_FACTOR,
+                _QUARANTINE_FENCE_RETRY_MAX_INTERVAL_S,
+            )
+        state.fence_attempts += 1
+        if peer_backoff is None:
+            next_peer_interval = _QUARANTINE_FENCE_RETRY_INITIAL_INTERVAL_S
+            next_peer_attempts = 1
+        else:
+            next_peer_interval = min(
+                peer_backoff[1] * _QUARANTINE_FENCE_RETRY_BACKOFF_FACTOR,
+                _QUARANTINE_FENCE_RETRY_MAX_INTERVAL_S,
+            )
+            next_peer_attempts = peer_backoff[2] + 1
+        self._peer_fence_backoff[peer_key] = (
+            now,
+            next_peer_interval,
+            next_peer_attempts,
+        )
+        detail = f" ({fence_err})" if fence_err else ""
+        self._maybe_log_quarantine_escalation(
+            decode_req=decode_req,
+            now=now,
+            reason=(
+                f"prefill {peer_addr} exceeded "
+                f"{_LOST_PREFILL_KV_RECLAIM_DELAY_S:.0f}s heartbeat loss and "
+                f"RDMA destination fence failed{detail}; next retry in "
+                f"{state.fence_retry_interval:.1f}s"
+            ),
+        )
+        return False
+
+    def _quarantine_reclaimable(
+        self,
+        entry,
+        now: float,
+        wall_now: Optional[float] = None,
+    ) -> bool:
+        decode_req, start_time, _, _, required_acks = entry
+        receiver = decode_req.kv_receiver
+        if receiver is None:
+            return False
+        kv_mgr = receiver.kv_mgr
+        if kv_mgr.is_abort_release_safe(decode_req.req.bootstrap_room, required_acks):
+            return True
+
+        # Reclaim only when the remote writer is provably fenced (RDMA
+        # registration revoked, prefill boot-epoch superseded by restart, or
+        # transport teardown explicitly confirmed after publication).
+        is_fenced_fn = getattr(kv_mgr, "is_quarantine_writer_fenced", None)
+        if callable(is_fenced_fn):
+            if is_fenced_fn(receiver):
+                return True
+        else:
+            rec_fence_gen = getattr(receiver, "rdma_fence_generation", None)
+            mgr_fence_gen = getattr(kv_mgr, "rdma_fence_generation", None)
+            if (
+                isinstance(rec_fence_gen, int)
+                and isinstance(mgr_fence_gen, int)
+                and mgr_fence_gen > rec_fence_gen
+            ):
+                return True
+            is_restarted_fn = getattr(kv_mgr, "is_prefill_peer_restarted", None)
+            peer_epoch = getattr(receiver, "prefill_boot_epoch", None)
+            if (
+                callable(is_restarted_fn)
+                and peer_epoch is not None
+                and is_restarted_fn(receiver.bootstrap_addr, peer_epoch)
+            ):
+                return True
+
+        # Guard unset or non-positive publication timestamps fail-closed so an
+        # earlier peer-loss timestamp can never match against 0.0.
+        publish_mono = getattr(receiver, "publish_monotonic_time", None)
+        init_time = getattr(receiver, "init_time", None)
+        has_valid_publish_mono = (
+            isinstance(publish_mono, (int, float))
+            and not isinstance(publish_mono, bool)
+            and math.isfinite(publish_mono)
+            and publish_mono > 0.0
+        )
+        has_valid_init_time = (
+            isinstance(init_time, (int, float))
+            and not isinstance(init_time, bool)
+            and math.isfinite(init_time)
+            and init_time > 0.0
+        )
+        if not has_valid_publish_mono and not has_valid_init_time:
+            self._maybe_log_quarantine_escalation(
+                decode_req=decode_req,
+                now=now,
+                reason="unset publication timestamp; holding quarantined fail-closed",
+            )
+            return False
+
+        # Heartbeat loss alone cannot prove remote RDMA writes stopped if only
+        # the control plane partitioned. Once the dead-peer timeout elapses,
+        # actively fence RDMA destinations before reclaiming; if fencing fails,
+        # keep pages quarantined with bounded retry backoff.
+        lost_mono_map = getattr(kv_mgr, "prefill_lost_monotonic", None)
+        lost_mono = (
+            lost_mono_map.get(receiver.bootstrap_addr)
+            if isinstance(lost_mono_map, dict)
+            else None
+        )
+        dead_peer_timed_out = False
+        if (
+            has_valid_publish_mono
+            and isinstance(lost_mono, (int, float))
+            and lost_mono >= publish_mono
+            and (now - lost_mono) >= _LOST_PREFILL_KV_RECLAIM_DELAY_S
+        ):
+            dead_peer_timed_out = True
+        elif lost_mono is None and has_valid_init_time:
+            lost_at = kv_mgr.prefill_lost_at.get(receiver.bootstrap_addr)
+            state = self._quarantine_states.get(id(decode_req))
+            held_age = now - (state.quarantined_at if state is not None else start_time)
+            if (
+                isinstance(lost_at, (int, float))
+                and lost_at >= init_time
+                and held_age >= _LOST_PREFILL_KV_RECLAIM_DELAY_S
+            ):
+                dead_peer_timed_out = True
+
+        if dead_peer_timed_out:
+            return self._attempt_quarantine_rdma_fence(
+                decode_req=decode_req,
+                receiver=receiver,
+                kv_mgr=kv_mgr,
+                now=now,
+            )
+        return False
+
+    def _try_resend_abort(self, entry) -> bool:
+        decode_req = entry[0]
+        receiver = decode_req.kv_receiver
+        if receiver is None:
+            return False
+        try:
+            receiver.resend_abort_notification()
+            return True
+        except Exception:
+            logger.exception(
+                "Failed to resend abort notification for quarantined room %s to %s",
+                decode_req.req.bootstrap_room,
+                getattr(receiver, "bootstrap_addr", "unknown"),
+            )
+            return False
+
+    def _maybe_resend_quarantined_aborts(
+        self,
+        entries: List[Tuple[DecodeRequest, float, float, int, int]],
+        now: float,
+    ) -> None:
+        for entry in entries:
+            decode_req, start_time, _, _, required_acks = entry
+            if required_acks <= 0 or self._is_host_destination(decode_req):
+                continue
+            receiver = decode_req.kv_receiver
+            if receiver is None:
+                continue
+            room = decode_req.req.bootstrap_room
+            if receiver.kv_mgr.is_abort_release_safe(room, required_acks):
+                continue
+            state = self._quarantine_states.get(id(decode_req))
+            if state is None:
+                state = _QuarantineEntryState(
+                    quarantined_at=start_time, last_resend_at=now
+                )
+                self._quarantine_states[id(decode_req)] = state
+                continue
+            if now - state.last_resend_at < state.resend_interval:
+                continue
+            self._try_resend_abort(entry)
+            state.last_resend_at = now
+            state.resend_count += 1
+            state.resend_interval = min(
+                state.resend_interval * _QUARANTINE_ABORT_RESEND_BACKOFF_FACTOR,
+                _QUARANTINE_ABORT_RESEND_MAX_INTERVAL_S,
+            )
+            logger.warning(
+                "Re-sent abort notification #%d for quarantined room %s to %s "
+                "(next retry in %.1fs).",
+                state.resend_count,
+                room,
+                getattr(receiver, "bootstrap_addr", "unknown"),
+                state.resend_interval,
+            )
+
+    def _quarantine(self, entry, *, now: Optional[float] = None) -> None:
+        decode_req = entry[0]
+        now_ts = time.monotonic() if now is None else now
+        logger.error(
+            f"PD drain timeout for room {decode_req.req.bootstrap_room}: holding "
+            f"its KV out of reuse until prefill {decode_req.kv_receiver.bootstrap_addr} "
+            "acks or peer lifecycle confirms drain; serving continues."
+        )
+        # Re-send ABORT under a fresh generation and schedule bounded periodic
+        # retries in case the first ABORT or its drain ACK was dropped.
+        self._try_resend_abort(entry)
+        self._quarantine_states[id(decode_req)] = _QuarantineEntryState(
+            quarantined_at=now_ts,
+            last_resend_at=now_ts,
+            resend_interval=_QUARANTINE_ABORT_RESEND_INITIAL_INTERVAL_S,
+            resend_count=1,
+        )
+
+    def _release_held(self, entry, *, now: float, outcome: str) -> None:
+        decode_req, start_time, _, idx, _ = entry
+        room = decode_req.req.bootstrap_room
+        if outcome == "reclaimed":
+            logger.warning(
+                f"Reclaiming quarantined KV of room {room}: its prefill acked "
+                "late or confirmed drain/restart."
+            )
+        progress = _ReleaseProgress()
+        try:
+            self._do_release(decode_req, idx, progress=progress)
+        except Exception as exc:
+            progress.attempts += 1
+            if (
+                not progress.is_complete()
+                and progress.attempts < _MAX_RELEASE_RETRY_ATTEMPTS
+            ):
+                logger.exception(
+                    "Deferred KV release failed for room %s (attempt %d/%d, "
+                    "pending_steps=%s); retaining unfinished steps for bounded retry.",
+                    room,
+                    progress.attempts,
+                    _MAX_RELEASE_RETRY_ATTEMPTS,
+                    progress.pending_steps(),
+                )
+                self._failed_release_retries.append((entry, outcome, progress))
+                return
+            self._quarantine_states.pop(id(decode_req), None)
+            if not progress.is_complete():
+                rec = self._record_terminal_failed_release(
+                    entry, outcome, progress, exc, now
+                )
+                logger.exception(
+                    "Deferred KV release failed terminally for room %s "
+                    "(rid=%s, attempts=%d/%d, pending_steps=%s, "
+                    "terminal_failed_releases=%d); retaining in terminal ledger.",
+                    rec.room,
+                    rec.rid,
+                    rec.failure_count,
+                    _MAX_RELEASE_RETRY_ATTEMPTS,
+                    rec.pending_steps,
+                    len(self._terminal_failed_releases),
+                )
+            else:
+                logger.exception(f"Deferred KV release failed for room {room}")
+            outcome = "error"
+        else:
+            self._quarantine_states.pop(id(decode_req), None)
+        self._observe_deferred_kv_release(
+            duration_seconds=max(0.0, now - start_time),
+            outcome=outcome,
+        )
 
     def release_memory_occupation(self):
         """Clean up in-flight transfers before releasing GPU memory."""
         self.queue.clear()
         # Pool is being torn down; drop held entries without per-request release.
         self._deferred_releases.clear()
+        if self._quarantined is not None:
+            self._quarantined.clear()
+        self._quarantine_states.clear()
+        self._peer_fence_backoff.clear()
+        self._failed_release_retries.clear()
+        if self._terminal_failed_releases:
+            logger.warning(
+                "Clearing %d terminal failed deferred release ledger entries during "
+                "full KV memory occupation release.",
+                len(self._terminal_failed_releases),
+            )
+            self._terminal_failed_releases.clear()
 
     def resume_memory_occupation(self):
         """Queues are already cleared on release; new transfers can be accepted."""
@@ -3469,9 +4574,10 @@ class SchedulerDisaggregationDecodeMixin:
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
         resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()
         self.waiting_queue.extend(resumed_reqs)
-        if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
-            # if there are still retracted requests, we do not allocate new requests
-            return
+        # While retracted requests wait for memory, admit no new transfers, but
+        # still retire finished ones: they hold destination pages the
+        # retracted requests may be waiting for.
+        admit_new = not self.disagg_decode_prealloc_queue.retracted_queue
 
         if not hasattr(self, "polling_count"):
             self.polling_count = 0
@@ -3480,7 +4586,10 @@ class SchedulerDisaggregationDecodeMixin:
         self.polling_count = (self.polling_count + 1) % self.polling_interval
 
         if self.polling_count % self.polling_interval == 0:
-            if get_disagg().disaggregation_decode_host_receive_threshold == 1:
+            if (
+                admit_new
+                and get_disagg().disaggregation_decode_host_receive_threshold == 1
+            ):
                 req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
                 self.disagg_decode_transfer_queue.extend(req_conns)
             transferred_reqs = (
@@ -3491,7 +4600,10 @@ class SchedulerDisaggregationDecodeMixin:
                     # Direct-to-host: KV data already in host pool, skip staging
                     self.hisparse_coordinator.admit_request_direct(req)
             self.waiting_queue.extend(transferred_reqs)
-            if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+            if (
+                admit_new
+                and get_disagg().disaggregation_decode_host_receive_threshold < 1
+            ):
                 # Give completed host transfers device space before new arrivals.
                 req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
                 self.disagg_decode_transfer_queue.extend(req_conns)

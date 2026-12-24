@@ -23,6 +23,11 @@ import torch.distributed as dist
 
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.shm_allreduce import (
+    check_shm_all_reduce_flags_latch,
+    shm_all_reduce_flags,
+    teardown_shm_all_reduce_flags,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
@@ -289,12 +294,28 @@ def all_reduce_flags(
 ) -> List[int]:
     """Reduce one small int per entry across `group`; every rank must pass the
     same number of entries in the same order. Empty or single-rank: unchanged."""
-    if not flags or dist.get_world_size(group) == 1:
+    if not flags:
+        check_shm_all_reduce_flags_latch(group)
+        return flags
+    if dist.get_world_size(group) == 1:
         return flags
 
-    tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
-    dist.all_reduce(tensor_to_reduce, op=op, group=group)
-    return tensor_to_reduce.tolist()
+    def _stock_gloo_all_reduce() -> List[int]:
+        tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
+        dist.all_reduce(tensor_to_reduce, op=op, group=group)
+        return tensor_to_reduce.tolist()
+
+    shm_result = shm_all_reduce_flags(
+        flags,
+        group,
+        op,
+        dist_mod=dist,
+        stock_fallback_fn=_stock_gloo_all_reduce,
+    )
+    if shm_result is not None:
+        return shm_result
+
+    return _stock_gloo_all_reduce()
 
 
 def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
@@ -520,6 +541,32 @@ class MetadataBuffers:
         self.bootstrap_room[idx] = 0
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
+
+    def reset_for_fake_transfer(self, idx: int) -> None:
+        """Initialize a slot that no prefill sender will write. A recycled slot
+        still holds the previous owner's cache stats, logprobs, hidden states
+        and DSA top-k positions, which can lie beyond the new request's KV."""
+        for buf in (
+            self.output_ids,
+            self.cached_tokens,
+            self.output_token_logprobs_val,
+            self.output_token_logprobs_idx,
+            self.output_top_logprobs_val,
+            self.output_top_logprobs_idx,
+            self.output_token_sampling_mask_len,
+            self.output_token_sampling_mask_idx,
+            self.output_token_sampling_logprobs,
+            self.output_topk_p,
+            self.output_topk_index,
+            self.output_hidden_states,
+            self.bootstrap_room,
+            self.kv_checksum,
+        ):
+            if buf is not None:
+                buf[idx].zero_()
+        if self.output_dsa_topk_indices is not None:
+            # Zero is a valid position; -1 is the "not written" fill.
+            self.output_dsa_topk_indices[idx].fill_(-1)
 
     def get_buf_infos(self):
         bufs = [

@@ -11,7 +11,11 @@ import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.utils import (
+    DisaggregationMode,
+    teardown_shm_all_reduce_flags,
+)
+from sglang.srt.layers.launch_slim import deactivate_launch_slim
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.runtime_context import get_context, get_device, get_disagg
 from sglang.srt.utils import get_available_gpu_memory
@@ -128,6 +132,8 @@ def handle_pd_role_switch(
         # is no in-place rollback.
         try:
             teardown_disaggregation(scheduler)
+            if new_role != "prefill":
+                deactivate_launch_slim()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             scheduler.init_disaggregation()
             scheduler._sync_disaggregation_mode_to_subcomponents()
@@ -247,6 +253,15 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             if km is not None:
                 km.teardown()
             scheduler.disagg_prefill_bootstrap_queue = None
+        if getattr(scheduler, "_w17_prelaunch_snapshot_enabled", False) or getattr(
+            scheduler, "_w17_retained_quarantine_pools", None
+        ):
+            scheduler._teardown_w17_prelaunch_index_snapshot()
+        if getattr(scheduler, "_w25_fake_bootstrap_fastpath_enabled", False):
+            scheduler._teardown_w25_fake_bootstrap_fastpath()
+        teardown_w30 = getattr(scheduler, "_teardown_w30_midforward_pbr_flush", None)
+        if callable(teardown_w30):
+            teardown_w30()
         scheduler.disagg_prefill_inflight_queue = []
     elif mode == DisaggregationMode.DECODE:
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)
@@ -260,6 +275,13 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
         CommonKVReceiver.close_all_sockets()
     scheduler.disagg_metadata_buffers = None
     scheduler.req_to_metadata_buffer_idx_allocator = None
+    teardown_shm_all_reduce_flags(
+        [
+            getattr(scheduler, "attn_cp_cpu_group", None),
+            getattr(scheduler, "attn_tp_cpu_group", None),
+            getattr(scheduler, "tp_cpu_group", None),
+        ]
+    )
     _release_prefix_cache_for_role_switch(scheduler)
 
 
