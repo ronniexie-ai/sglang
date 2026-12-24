@@ -11,9 +11,13 @@ graph launch.
 
 Correctness contract:
 
-- The caller only routes here when the replay is padding-free
-  (raw_bs == padded bs) and TBO / pdmux / LoRA are off, so every
-  Python-visible branch inside the backends is constant per key.
+- The caller only routes here when TBO / pdmux / LoRA are off and the replay is
+  padding-free (raw_bs == padded bs) or, when opted in via
+  ``SGLANG_OPT_H200_PADDED_METADATA_GLUE=1`` outside ragged verify mode, a
+  non-IDLE padded replay (0 < raw_bs < padded bs) of a backend-declared DSV4
+  glue whose prep reads only the padded static registry slots (tail zeroed /
+  sentinel-filled by ``buffer_registry.fill_from``); so every Python-visible
+  branch inside the backends is constant per key.
 - Python side effects (each backend's ``forward_metadata`` object) are
   snapshotted at capture time and re-installed on every replay; the graph
   replays only the device ops that refresh the tensors those objects point to.

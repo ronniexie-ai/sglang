@@ -830,13 +830,34 @@ class ModelRunner:
 
     def maybe_init_lora_manager(self):
         if self.spec_algorithm.is_uno():
+            from sglang.srt.models.deepseek_common.moe_transport import (
+                disable_d1_hybrid_tp8_shared_for_model,
+                disable_d1_moe_scatter_rs_for_model,
+            )
             from sglang.srt.speculative.uno_lora import init_uno_lora_manager
 
+            disable_d1_hybrid_tp8_shared_for_model(
+                self.model, reason="UNO LoRA manager initialized"
+            )
+            disable_d1_moe_scatter_rs_for_model(
+                self.model, reason="UNO LoRA manager initialized"
+            )
             self.lora_manager, self.uno_lora_id = init_uno_lora_manager(self)
             return
 
         # Adapters apply to the target model only; the draft runs unadapted.
         if get_lora().enable_lora and not self.is_draft_worker:
+            from sglang.srt.models.deepseek_common.moe_transport import (
+                disable_d1_hybrid_tp8_shared_for_model,
+                disable_d1_moe_scatter_rs_for_model,
+            )
+
+            disable_d1_hybrid_tp8_shared_for_model(
+                self.model, reason="LoRA manager initialized"
+            )
+            disable_d1_moe_scatter_rs_for_model(
+                self.model, reason="LoRA manager initialized"
+            )
             self.init_lora_manager()
 
     def maybe_enable_batch_invariant_mode(self):

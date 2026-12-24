@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.quantization.fp8_block32_qdq import fp8_block32_quant_dequant
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -21,12 +22,17 @@ from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_lm_head import (
+    attach_fp8_lm_head,
+    resolve_fp8_lm_head_use,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -37,6 +43,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import deepseek_v4_attn_proj as dsv41_attn_proj
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.dbrx import ReplicatedLinear
@@ -136,6 +143,9 @@ class DSparkAttention(MqaAttentionBase):
         )
 
         self._use_fast_kernel = envs.SGLANG_DSPARK_FAST_KERNEL.get()
+        # The draft rows' TP-local heads (8 at TP8) run as one FlashMLA row per
+        # request instead of every row padded to 64 heads.
+        self._pack_draft_heads = dsv41_sm90_on("decode") and get_platform().is_sm90
         self.alt_streams = alt_streams
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
@@ -187,22 +197,63 @@ class DSparkAttention(MqaAttentionBase):
         x: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        q = self.q_norm(q)
-        q, _ = self.wq_b(q)
+        used_fused_q_norm = False
+        if _is_cuda and self.is_dsv41:
+            from sglang.kernels.ops.quantization.fp8_block32_fused_rmsnorm_quant import (
+                can_use_h200_d1_fused_rmsnorm_block32_quant_tensor,
+                fused_rmsnorm_block32_act_quant_ue8m0,
+                h200_d1_fused_rmsnorm_block32_quant_enabled,
+                is_h200_d1_decode_forward_batch,
+                linear_accepts_h200_block32_ue8m0_prequant,
+            )
+
+            if (
+                h200_d1_fused_rmsnorm_block32_quant_enabled()
+                and is_h200_d1_decode_forward_batch(forward_batch)
+                and can_use_h200_d1_fused_rmsnorm_block32_quant_tensor(
+                    q, self.q_norm, expected_k=1280
+                )
+                and linear_accepts_h200_block32_ue8m0_prequant(
+                    self.wq_b, m=int(q.shape[0]), expected_k=1280
+                )
+            ):
+                _, q_quant = fused_rmsnorm_block32_act_quant_ue8m0(
+                    q,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    emit_bf16=False,
+                )
+                q, _ = self.wq_b(q_quant)
+                used_fused_q_norm = True
+        if not used_fused_q_norm:
+            q = self.q_norm(q)
+            q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
             if self._use_fast_kernel and not _is_npu:
-                fused_rope_inplace(
-                    q[..., -self.rope_head_dim :],
-                    None,
-                    self.freqs_cis,
-                    positions=positions,
-                )
+                if not (
+                    self.attn_proj is not None
+                    and dsv41_attn_proj.q_rope_rows(
+                        self.attn_proj,
+                        q=q,
+                        freqs_cis=self.freqs_cis,
+                        positions=positions,
+                        draft=True,
+                    )
+                ):
+                    fused_rope_inplace(
+                        q[..., -self.rope_head_dim :],
+                        None,
+                        self.freqs_cis,
+                        positions=positions,
+                    )
             else:
                 apply_rotary_emb(
                     q[..., -self.rope_head_dim :], self.freqs_cis[positions]
@@ -258,6 +309,7 @@ class DSparkAttention(MqaAttentionBase):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         *,
+        x_quant=None,
         defer_all_reduce: bool = False,
     ) -> torch.Tensor:
         # Idle ranks have no draft KV rows or attention metadata, but still
@@ -269,7 +321,6 @@ class DSparkAttention(MqaAttentionBase):
 
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
-        rd = self.rope_head_dim
 
         enable_multi_stream = (
             self.alt_streams is not None
@@ -277,6 +328,13 @@ class DSparkAttention(MqaAttentionBase):
             and hidden_states.shape[0] <= self._multi_stream_bs_limit
         )
 
+        pack_draft_rows = (
+            self._pack_draft_heads
+            and attn_backend.dspark_draft_rows_per_req(
+                forward_batch=forward_batch, num_heads=self.n_local_heads
+            )
+            > 0
+        )
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
         if (
@@ -289,18 +347,22 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS:
+        elif self.n_local_heads < _PAD_NUM_HEADS and not pack_draft_rows:
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
+        x_linear = x_quant if x_quant is not None else hidden_states
         if enable_multi_stream:
             current_stream = torch.cuda.current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
+            if isinstance(x_quant, tuple):
+                x_quant[0].record_stream(stream_kv)
+                x_quant[1].record_stream(stream_kv)
             with torch.cuda.stream(stream_kv):
-                kv = self.kv_proj_only(hidden_states)
+                kv = self.kv_proj_only(x_linear)
                 self._store_block_kv(
                     kv=kv,
                     positions=positions,
@@ -308,10 +370,12 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(
+                x_linear, positions, q_out=q_out, forward_batch=forward_batch
+            )
             current_stream.wait_stream(stream_kv)
         else:
-            kv = self.kv_proj_only(hidden_states)
+            kv = self.kv_proj_only(x_linear)
             self._store_block_kv(
                 kv=kv,
                 positions=positions,
@@ -319,7 +383,9 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(
+                x_linear, positions, q_out=q_out, forward_batch=forward_batch
+            )
 
         if q_padded is not None:
             q = q_padded
@@ -334,11 +400,45 @@ class DSparkAttention(MqaAttentionBase):
             compress_ratio=0,
             attn_sink=attn_sink,
             save_kv_cache=False,
+            **({"pack_draft_rows": True} if pack_draft_rows else {}),
         )
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
+        o = self._wo_a_input(o, positions)
+        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        if self._use_fast_kernel:
+            o = _apply_wo_a_bf16_matmul(
+                o,
+                wo_a,
+                is_decode=forward_batch.forward_mode.is_decode(),
+                is_target_verify=forward_batch.forward_mode.is_target_verify(),
+                fast_path=self.is_dsv41,
+            )
+        else:
+            o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
+        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+        return (
+            mhc.AttnOutput(out)
+            if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
+            else out
+        )
+
+    def _wo_a_input(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """o [T, H, Dh] -> the [T, G, H * Dh / G] wo_a input."""
+        rd = self.rope_head_dim
+        if self._use_fast_kernel and self.attn_proj is not None:
+            rows = dsv41_attn_proj.draft_wo_a_rope_qdq(
+                self.attn_proj,
+                o=o,
+                freqs_cis=self.freqs_cis,
+                positions=positions,
+                num_groups=self.n_local_groups,
+            )
+            if rows is not None:
+                return rows
         if self._use_fast_kernel:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
@@ -369,24 +469,10 @@ class DSparkAttention(MqaAttentionBase):
             self.n_local_groups,
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        if self._use_fast_kernel:
-            o = _apply_wo_a_bf16_matmul(
-                o,
-                wo_a,
-                is_decode=forward_batch.forward_mode.is_decode(),
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                fast_path=self.is_dsv41,
-            )
-        else:
-            o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
-        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
-        return (
-            mhc.AttnOutput(out)
-            if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
-            else out
-        )
+        if self.attn_proj is not None:
+            # The V4.1 reference rounds the draft's wo_a input too.
+            o = fp8_block32_quant_dequant(o)
+        return o
 
     @staticmethod
     def accepts_mxfp8_swizzled_input():
@@ -658,8 +744,24 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
     def _run_boundary_attention(
         self, hidden_states, positions, forward_batch, quantized
     ):
+        x_quant = None
+        if quantized is not None:
+            from sglang.kernels.ops.quantization.fp8_block32_fused_rmsnorm_quant import (
+                Block32PreQuant,
+            )
+
+            if (
+                isinstance(quantized, Block32PreQuant)
+                and quantized.q.shape == hidden_states.shape
+                and quantized.q.device == hidden_states.device
+            ):
+                x_quant = quantized
         return self.self_attn(
-            positions, hidden_states, forward_batch, defer_all_reduce=True
+            positions,
+            hidden_states,
+            forward_batch,
+            x_quant=x_quant,
+            defer_all_reduce=True,
         )
 
     def forward(self, positions, hidden_states, forward_batch):
@@ -829,6 +931,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.embed_tokens: Optional[nn.Module] = None
             self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
+        self._fp8_lm_head_use = resolve_fp8_lm_head_use()
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -844,6 +947,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
+        if self._fp8_lm_head_use.draft and self.lm_head.fp8_head is None:
+            attach_fp8_lm_head(self.lm_head, use=self._fp8_lm_head_use)
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         stage0 = self.stages[0]
@@ -993,7 +1098,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         last = self.stages[-1]
         x = last.norm(x_post_hc)
         weight = self.lm_head.weight
-        if self._use_fp32_lm_head and weight.is_floating_point():
+        if self._fp8_lm_head_use.draft:
+            local_logits = self.lm_head.fp8_head(x)
+        elif self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
         else:
             local_logits = project_through_lm_head(x, self.lm_head)
