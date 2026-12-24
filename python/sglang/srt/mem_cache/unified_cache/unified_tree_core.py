@@ -44,7 +44,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixKey, _radix_o1_key_walk_enabled
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -407,6 +407,8 @@ class _InsertWalkState(msgspec.Struct):
     params: InsertParams
     priority: int
     result: InsertResult
+    key_offset: int = 0
+    o1_walk: Optional[bool] = None
     total_prefix_length: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
@@ -978,6 +980,28 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = self.root_node
         matched_len = 0
         pinned_len = 0
+        if _radix_o1_key_walk_enabled():
+            key_len = len(key)
+            key_offset = 0
+            while key_offset < key_len:
+                child = node.children.get(key.child_key_at(key_offset, self.page_size))
+                if child is None:
+                    break
+                value = child.component_data[BASE_COMPONENT_TYPE].value
+                if value is None:
+                    break
+                prefix_len = child.key.match_at(
+                    key, key_offset, page_size=self.page_size
+                )
+                if prefix_len == 0:
+                    break
+                matched_len += prefix_len
+                node = child
+                pinned_len += len(child.key)
+                if prefix_len < len(child.key):
+                    break
+                key_offset += prefix_len
+            return matched_len, node.id, pinned_len
         while len(key) > 0:
             child = node.children.get(key.child_key(self.page_size))
             if child is None:
@@ -1080,6 +1104,43 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
 
+    def collect_full_device_indices_tail(
+        self, from_node_id: NodeId, until_node_id: NodeId, start_offset: int
+    ) -> tuple[int, torch.Tensor]:
+        """Return ``(total_path_len, path[start_offset:])`` without concatenating
+        ancestor tensors wholly before ``start_offset``."""
+        until_node = self.node_by_id(until_node_id)
+        chunks_leaf_to_root: list[torch.Tensor] = []
+        total_len = 0
+        node = self.node_by_id(from_node_id)
+        while node is not until_node:
+            value = node.component_data[BASE_COMPONENT_TYPE].value
+            assert value is not None
+            chunks_leaf_to_root.append(value)
+            total_len += len(value)
+            node = node.parent
+        if total_len == 0 or start_offset >= total_len:
+            return total_len, self._empty_device_indices
+        if start_offset < 0:
+            start_offset = 0
+        tail_chunks: list[torch.Tensor] = []
+        cursor = total_len
+        for value in chunks_leaf_to_root:
+            node_start = cursor - len(value)
+            if cursor <= start_offset:
+                break
+            if node_start < start_offset:
+                tail_chunks.append(value[start_offset - node_start :])
+                break
+            tail_chunks.append(value)
+            cursor = node_start
+        if not tail_chunks:
+            return total_len, self._empty_device_indices
+        if len(tail_chunks) == 1:
+            return total_len, tail_chunks[0]
+        tail_chunks.reverse()
+        return total_len, torch.cat(tail_chunks)
+
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
         if node != self.root_node:
@@ -1113,6 +1174,119 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether neither a confirmed nor an in-flight external copy exists."""
         return not node.external_cache_stored and node.write_through_pending_id is None
 
+    def resolve_locked_anchor(
+        self,
+        node_id: Optional[NodeId],
+        expected_len: int,
+        key: RadixKey,
+    ) -> Optional[list[UnifiedTreeNode]]:
+        """Validate ``node_id`` as a live, locked, non-evicted anchor covering
+        the exact prefix ``[0, expected_len)`` of ``key`` and return the
+        root-to-anchor chain."""
+        if (
+            node_id is None
+            or expected_len <= 0
+            or (self.page_size > 1 and expected_len % self.page_size != 0)
+            or key.is_bigram
+            or expected_len > len(key)
+        ):
+            return None
+        anchor = self._node_arena.get(node_id)
+        if anchor is None or anchor is self.root_node:
+            return None
+        chain_rev: list[UnifiedTreeNode] = []
+        total_len = 0
+        cur: Optional[UnifiedTreeNode] = anchor
+        while cur is not None and cur is not self.root_node:
+            if cur.id not in self._node_arena:
+                return None
+            cd = cur.component_data[BASE_COMPONENT_TYPE]
+            if cd.value is None or cd.lock_ref <= 0:
+                return None
+            if (
+                cur.key is None
+                or cur.key.is_bigram
+                or len(cur.key) <= 0
+                or (self.page_size > 1 and len(cur.key) % self.page_size != 0)
+            ):
+                return None
+            if (
+                cur.key.extra_key != key.extra_key
+                or cur.key.cache_salt != key.cache_salt
+            ):
+                return None
+            parent = cur.parent
+            if (
+                parent is None
+                or parent.children.get(cur.key.child_key(self.page_size)) is not cur
+            ):
+                return None
+            total_len += len(cur.key)
+            if total_len > expected_len:
+                return None
+            chain_rev.append(cur)
+            cur = parent
+        if cur is not self.root_node or total_len != expected_len or not chain_rev:
+            return None
+        chain = list(reversed(chain_rev))
+        key_ids = key.token_ids
+        first_key = chain[0].key
+        last_key = chain[-1].key
+        if (
+            first_key.token_ids[0] != key_ids[0]
+            or last_key.token_ids[len(last_key) - 1]
+            != key_ids[expected_len - 1]
+        ):
+            return None
+        # Exact full-prefix verification across every ancestor segment in
+        # [0, expected_len) so any interior token mismatch fails closed and
+        # falls back to a full root-to-leaf walk.
+        off = 0
+        key_ids_type = type(key_ids)
+        for anc in chain:
+            anc_key = anc.key
+            node_ids = anc_key.token_ids
+            if type(node_ids) is not key_ids_type:
+                return None
+            node_len = len(anc_key)
+            end = off + node_len
+            node_seg = node_ids if node_len == len(node_ids) else node_ids[:node_len]
+            if key_ids[off:end] != node_seg:
+                return None
+            off = end
+        if off != expected_len:
+            return None
+        return chain
+
+    def touch_anchored_path(
+        self,
+        anchor_chain: Sequence[UnifiedTreeNode],
+        priority: int,
+        *,
+        inserted_len: int = 0,
+        refresh_insert_end: bool = False,
+    ) -> None:
+        """Mirror root-to-anchor walk timestamps, priorities, non-write-back
+        hit counts, and optional INSERT_END LRU refresh without re-comparing
+        ancestor token arrays."""
+        self._touch_node(self.root_node)
+        self.root_node.priority = max(self.root_node.priority, priority)
+        node_end = 0
+        for anc in anchor_chain:
+            self._touch_node(anc)
+            anc.priority = max(anc.priority, priority)
+            node_end += len(anc.key)
+            if node_end > inserted_len and not self.is_write_back and not anc.evicted:
+                anc.hit_count += 1
+        if refresh_insert_end and anchor_chain:
+            target = anchor_chain[-1]
+            for component in self.components:
+                if component.component_type == BASE_COMPONENT_TYPE:
+                    continue
+                component.refresh_lru(
+                    LRURefreshPhase.INSERT_END, target, self.root_node
+                )
+
     def begin_insert(self, params: InsertParams) -> InsertStepResult:
         """Start the insert, running to its first barrier or completion."""
         # Insert walks are single-flight; a live walk means re-entrancy.
@@ -1122,7 +1296,38 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         value = params.value
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
         key = key.page_aligned(self.page_size)
-        if value is not None:
+        anchor_prefix_len = params.anchor_prefix_len
+        use_anchor = params.anchor_node_id is not None
+        if use_anchor:
+            if (
+                self.is_eagle
+                or params.rotation_base is not None
+                or (self.enable_hicache and not self.is_write_back)
+                or self.enable_external_cache_linker
+            ):
+                raise ValueError(
+                    "Anchored insert is incompatible with EAGLE, rotation_base, "
+                    "write-through HiCache, or external cache linker"
+                )
+            if anchor_prefix_len <= 0 or (
+                self.page_size > 1 and anchor_prefix_len % self.page_size != 0
+            ):
+                raise ValueError(
+                    f"Anchored insert requires positive page-aligned prefix len, "
+                    f"got {anchor_prefix_len} (page_size={self.page_size})"
+                )
+            if anchor_prefix_len > len(key):
+                raise ValueError(
+                    f"Anchored insert prefix {anchor_prefix_len} exceeds key len {len(key)}"
+                )
+            suffix_len = len(key) - anchor_prefix_len
+            if value is None or len(value) < suffix_len:
+                raise ValueError(
+                    f"Anchored insert value len {0 if value is None else len(value)} "
+                    f"< suffix len {suffix_len}"
+                )
+            value = value[:suffix_len]
+        elif value is not None:
             value = value[: len(key)]
         else:
             value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
@@ -1130,6 +1335,38 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         priority = params.priority
         if priority is None:
             priority = 0
+        if use_anchor:
+            anchor_chain = self.resolve_locked_anchor(
+                params.anchor_node_id, anchor_prefix_len, key
+            )
+            if anchor_chain is None:
+                raise ValueError(
+                    f"Anchored insert target {params.anchor_node_id!r} failed validation "
+                    f"for prefix length {anchor_prefix_len}"
+                )
+            self.touch_anchored_path(
+                anchor_chain,
+                priority,
+                inserted_len=params.inserted_len,
+                refresh_insert_end=False,
+            )
+            self._ongoing_insert_walk_state = _InsertWalkState(
+                phase=_InsertPhase.WALK,
+                node=anchor_chain[-1],
+                key=key,
+                value=value,
+                params=params,
+                priority=priority,
+                result=InsertResult(
+                    prefix_len=0,
+                    adopted_ranges={} if params.track_adopted_ranges else None,
+                ),
+                key_offset=anchor_prefix_len,
+                o1_walk=True,
+                total_prefix_length=anchor_prefix_len,
+            )
+            return self._advance_insert()
+
         self._touch_node(self.root_node)
         self.root_node.priority = max(self.root_node.priority, priority)
         if len(key) == 0:
@@ -1167,6 +1404,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 prefix_len=0,
                 adopted_ranges={} if params.track_adopted_ranges else None,
             ),
+            o1_walk=_radix_o1_key_walk_enabled(),
         )
         return self._advance_insert()
 
@@ -1200,18 +1438,36 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """
         node = self.root_node
         total_prefix_length = 0
-        while len(key) > 0:
-            child_key = key.child_key(self.page_size)
-            if child_key not in node.children:
-                break
-            child = node.children[child_key]
-            prefix_len = child.key.match(key, page_size=self.page_size)
-            node = child
-            total_prefix_length += prefix_len
-            key = key[prefix_len:]
-            if prefix_len < len(child.key):
-                # The walk would split here; the fragment inherits this base.
-                break
+        if _radix_o1_key_walk_enabled():
+            key_len = len(key)
+            key_offset = 0
+            while key_offset < key_len:
+                child_key = key.child_key_at(key_offset, self.page_size)
+                if child_key not in node.children:
+                    break
+                child = node.children[child_key]
+                prefix_len = child.key.match_at(
+                    key, key_offset, page_size=self.page_size
+                )
+                node = child
+                total_prefix_length += prefix_len
+                key_offset += prefix_len
+                if prefix_len < len(child.key):
+                    # The walk would split here; the fragment inherits this base.
+                    break
+        else:
+            while len(key) > 0:
+                child_key = key.child_key(self.page_size)
+                if child_key not in node.children:
+                    break
+                child = node.children[child_key]
+                prefix_len = child.key.match(key, page_size=self.page_size)
+                node = child
+                total_prefix_length += prefix_len
+                key = key[prefix_len:]
+                if prefix_len < len(child.key):
+                    # The walk would split here; the fragment inherits this base.
+                    break
         if node is self.root_node or node.rotation_base == rotation_base:
             return None
         return total_prefix_length, node
@@ -1269,14 +1525,29 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        o1_walk = getattr(state, "o1_walk", None)
+        if o1_walk is None:
+            o1_walk = _radix_o1_key_walk_enabled()
+        if o1_walk:
+            key_rem = len(key) - state.key_offset
+            child_key = (
+                key.child_key_at(state.key_offset, self.page_size)
+                if key_rem > 0
+                else None
+            )
+        else:
+            child_key = key.child_key(self.page_size) if len(key) else None
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
         step_actions = state.pending_actions
         node = state.node.children[child_key]
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = (
+            node.key.match_at(key, state.key_offset, page_size=self.page_size)
+            if o1_walk
+            else node.key.match(key, page_size=self.page_size)
+        )
         if prefix_len < len(node.key):
             node, action = self._split_node(node.key, node, prefix_len)
             if action is not None:
@@ -1361,7 +1632,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._build_backup_kv_action(node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
+        o1_walk = getattr(state, "o1_walk", None)
+        if o1_walk is None:
+            o1_walk = _radix_o1_key_walk_enabled()
+        if o1_walk:
+            state.key_offset += prefix_len
+        else:
+            state.key = state.key[prefix_len:]
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1373,15 +1650,27 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
+        key_rem = len(state.key) - state.key_offset
+        if key_rem > 0:
+            # Always materialize a standalone copy of the newly inserted suffix so
+            # stored tree nodes never alias a mutable request token array or carry
+            # a limit-capped view.
+            o1_walk = getattr(state, "o1_walk", None)
+            if o1_walk is None:
+                o1_walk = _radix_o1_key_walk_enabled()
+            tail_key = (
+                state.key[state.key_offset :]
+                if o1_walk or state.key_offset > 0 or state.key.limit is not None
+                else state.key
+            )
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
                 state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
+                state.total_prefix_length + len(tail_key),
             )
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
+                tail_key,
                 state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,
@@ -1527,7 +1816,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> UnifiedTreeNode:
         new_node = self._new_node(priority=priority)
         new_node.parent = parent
-        new_node.key = key
+        new_node.key = key[:] if key.limit is not None else key
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, parent)
         # Chain-constant under sharding: the pre-flight decline in
@@ -2463,7 +2752,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         new_node = self._new_node(priority=node.priority)
         new_node.parent = node
-        new_node.key = key
+        new_node.key = key[:] if key.limit is not None else key
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value

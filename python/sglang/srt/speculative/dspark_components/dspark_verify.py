@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import random
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -36,7 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
     offer_future_relay_buffers,
@@ -137,6 +137,8 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    # Set when the target defers its verify gather (defer_plain_verify_gather).
+    _target_logits_processor: Optional[LogitsProcessor] = None
 
     def __init__(
         self,
@@ -152,8 +154,10 @@ class TargetVerifyExecutor:
         simulated_correct_len: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        target_logits_processor: Optional[LogitsProcessor] = None,
     ) -> None:
         self.target_worker = target_worker
+        self._target_logits_processor = target_logits_processor
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
         self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
         self._fused_argmax = target_uses_fused_argmax(target_worker)
@@ -287,6 +291,8 @@ class TargetVerifyExecutor:
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch, self.target_worker
         )
+        if self.verify_epilogue is not None:
+            self.verify_epilogue.wait_for_result_copy_done()
         self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -302,6 +308,7 @@ class TargetVerifyExecutor:
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
         sampling_info,
+        keep_vocab_shard: bool = False,
     ) -> TargetVerifyResult:
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
@@ -334,6 +341,8 @@ class TargetVerifyExecutor:
             seq_lens_sum_backup=seq_lens_sum_backup,
         )
 
+        if self._drop_or_gather_vocab_shard(result, keep=keep_vocab_shard):
+            return result
         if sampling_info is not None:
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=result.logits_output.next_token_logits,
@@ -342,6 +351,25 @@ class TargetVerifyExecutor:
             )
 
         return result
+
+    def _drop_or_gather_vocab_shard(
+        self, result: TargetVerifyResult, *, keep: bool
+    ) -> bool:
+        """Gathers deferred vocab-shard logits into the full ones; returns True,
+        dropping them instead, when a replay's folded accept was their only reader."""
+        processor = self._target_logits_processor
+        logits_output = result.logits_output
+        if processor is None or not processor.is_deferred_shard(
+            logits_output.next_token_logits
+        ):
+            return False
+        if keep and result.can_run_cuda_graph:
+            logits_output.next_token_logits = None
+            return True
+        logits_output.next_token_logits = processor.finish_deferred_gather(
+            logits_output.next_token_logits
+        )
+        return False
 
     def _forward_prepared_verify(
         self,
@@ -361,6 +389,8 @@ class TargetVerifyExecutor:
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
+        if self.verify_epilogue is not None:
+            self.verify_epilogue.wait_for_result_copy_done()
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -574,6 +604,10 @@ class StaticVerifyIO(msgspec.Struct, frozen=True):
 
 
 class DsparkVerifyEpilogue:
+    # Set before capture when the target defers its verify gather: the logits
+    # here are vocab shards, argmaxed by the target's deferred_argmax.
+    vocab_shard_argmax: Optional[Callable] = None
+
     def __init__(
         self,
         *,
@@ -590,6 +624,7 @@ class DsparkVerifyEpilogue:
         accept_tail_max_bs: int = 0,
         deferred_commit: Optional[DeferredContextCommit] = None,
         post_fold: bool = False,
+        fold_block_accept_lens: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
@@ -636,6 +671,10 @@ class DsparkVerifyEpilogue:
         self.out_tokens_buf = torch.zeros(
             (self.max_bs, self.stride), dtype=torch.int64, device=device
         )
+        # The step result's D2H reads these accept buffers on the copy stream,
+        # which the next target verify replay overwrites; this event fences it.
+        self._result_copy_done_event = None
+        self._result_copy_pending = False
         # Under the accept-site broadcast the fused tail serves only simulate_fold,
         # whose broadcast inputs (length, draw) the kernel can take.
         self._tail_broadcasts = bool(fused_accept_tail) and tp_sync.enabled(
@@ -656,7 +695,10 @@ class DsparkVerifyEpilogue:
         )
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
-            if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+            if (
+                fold_block_accept_lens
+                or envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+            )
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
@@ -668,6 +710,9 @@ class DsparkVerifyEpilogue:
         self.folds_engram_commit = False
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
+        # All captured (logits_ptr, hidden_ptr) variants per batch size so
+        # multi-variant graphs (e.g. attention / LoRA variants) do not clobber each other.
+        self.static_io_variants: dict[int, list[StaticVerifyIO]] = {}
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -705,6 +750,13 @@ class DsparkVerifyEpilogue:
         self.inject_gate_buf.fill_(1 if armed else 0)
 
     def begin_static_step(self, bs: int, armed: bool) -> None:
+        if bs <= 0 or bs > self.max_bs:
+            # Idle (bs==0) or eager-overflow (bs>max_bs): never arm static
+            # commits and always keep verify_lens_buf zeroed so no slot writes.
+            self.verify_lens_buf.zero_()
+            self.inject_gate_buf.zero_()
+            self._static_step_state = (0, False) if bs == 0 else None
+            return
         state = (bs, armed)
         if self._static_step_state == state:
             return
@@ -740,11 +792,48 @@ class DsparkVerifyEpilogue:
         )
         if capturing:
             self.static_io[bs] = io
+            variants = self.static_io_variants.setdefault(bs, [])
+            ptrs = (
+                io.logits.data_ptr(),
+                io.hidden.data_ptr(),
+                io.seq_lens.data_ptr(),
+                io.out_cache_loc.data_ptr(),
+            )
+            for idx, prev in enumerate(variants):
+                prev_ptrs = (
+                    prev.logits.data_ptr(),
+                    prev.hidden.data_ptr(),
+                    prev.seq_lens.data_ptr(),
+                    prev.out_cache_loc.data_ptr(),
+                )
+                if prev_ptrs == ptrs:
+                    variants[idx] = io
+                    break
+            else:
+                variants.append(io)
         committed_engram = self.run_static(
             io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
         )
         if committed_engram and capturing:
             self.folds_engram_commit = True
+
+    def record_result_copy_done(self) -> None:
+        """Called on the copy stream once the step result has read the accept buffers.
+        A later record also covers an earlier pending copy: both are on that stream."""
+        if self._result_copy_done_event is None:
+            device_module = torch.get_device_module(self.correct_len_buf.device)
+            self._result_copy_done_event = device_module.Event()
+        self._result_copy_done_event.record()
+        self._result_copy_pending = True
+
+    def wait_for_result_copy_done(self) -> None:
+        """Gate the next target verify replay, leaving the draft before it overlapped."""
+        if not self._result_copy_pending:
+            return
+        torch.get_device_module(
+            self.correct_len_buf.device
+        ).current_stream().wait_event(self._result_copy_done_event)
+        self._result_copy_pending = False
 
     def run_static(
         self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
@@ -841,7 +930,11 @@ class DsparkVerifyEpilogue:
         bs = candidates.shape[0]
         target_predict = bonus_in = bonus_parts = None
         if not self.simulate_fold:
-            target_predict = _row_argmax(logits, fused=self._fused_argmax).view(-1)
+            target_predict = (
+                _row_argmax(logits, fused=self._fused_argmax)
+                if self.vocab_shard_argmax is None
+                else self.vocab_shard_argmax(logits)
+            ).view(-1)
         elif self._tail_broadcasts:
             bonus_in = self._sim_bonus(logits, bs)
             # Rank 0's length and draw, as build_accept_outs broadcasts them.
@@ -1050,6 +1143,7 @@ class DsparkVerifyEpilogue:
             verify_num_draft_tokens=self.stride,
             cutoff_verify_lens=cutoff_verify_lens,
             fused_argmax=self._fused_argmax,
+            row_argmax=self.vocab_shard_argmax,
         )
         if self.simulate_fold:
             # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.

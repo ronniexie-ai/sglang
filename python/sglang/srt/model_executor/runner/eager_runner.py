@@ -373,6 +373,7 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        local_embeds = None
 
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
@@ -380,7 +381,12 @@ class EagerRunner(BaseRunner):
             )
         else:
             input_embeds = kwargs.get("input_embeds")
-            if input_embeds is None:
+            if input_embeds is None and (
+                shard_embeds := getattr(model, "cp_shard_input_embeds", None)
+            ):
+                # The model may build this rank's shard directly; None embeds the chunk.
+                local_embeds = shard_embeds(forward_batch.input_ids, forward_batch)
+            if input_embeds is None and local_embeds is None:
                 input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
@@ -392,6 +398,7 @@ class EagerRunner(BaseRunner):
             positions,
             forward_batch,
             forward_batch.input_ids,
+            sharded_hidden_states=local_embeds,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
             hidden_states = model.model(
@@ -412,6 +419,10 @@ class EagerRunner(BaseRunner):
                 else hidden_states
             )
 
+        # DSV4 owns its output layout: the body may return only the late-layer tail.
+        if (finish := getattr(model, "logits_from_cp_hidden_states", None)) is not None:
+            return finish(hidden_states, aux_hidden_states, forward_batch)
+
         stream = torch.cuda.current_stream()
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
@@ -425,21 +436,12 @@ class EagerRunner(BaseRunner):
                     cp_gather_after_forward(aux, forward_batch, stream)
                     for aux in aux_hidden_states
                 ]
-        logits_kwargs = {}
-        # DSV4 returns (hidden_states, hidden_states_before_norm) from its model body.
-        if isinstance(hidden_states, tuple):
-            hidden_states, hidden_states_before_norm = hidden_states
-            # Mirror DeepseekV4ForCausalLM.forward: drop pre_hc_head when
-            # DSpark aux capture is on, else it overrides the packed aux.
-            if aux_hidden_states is None:
-                logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
         return model.logits_processor(
             forward_batch.input_ids,
             hidden_states,
             model.lm_head,
             forward_batch,
             aux_hidden_states,
-            **logits_kwargs,
         )
 
     def _execute_idle(

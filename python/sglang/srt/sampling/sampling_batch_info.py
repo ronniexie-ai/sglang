@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -130,30 +131,54 @@ class SamplingBatchInfo:
         reqs = batch.reqs
         device = batch.device
         _pin = is_pin_memory_available(device)
-        temperatures = (
-            torch.tensor(
-                [r.sampling_params.temperature for r in reqs],
+        if os.getenv("SGLANG_OPT_W72_S1_HOST_BREAK_SLIM", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            packed_fp32 = torch.tensor(
+                [
+                    [r.sampling_params.temperature for r in reqs],
+                    [r.sampling_params.top_p for r in reqs],
+                    [r.sampling_params.min_p for r in reqs],
+                ],
                 dtype=torch.float,
                 pin_memory=_pin,
+            ).to(device, non_blocking=True)
+            temperatures = packed_fp32[0].view(-1, 1)
+            top_ps = packed_fp32[1]
+            min_ps = packed_fp32[2]
+            top_ks = torch.tensor(
+                [r.sampling_params.top_k for r in reqs],
+                dtype=torch.int32,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
+        else:
+            temperatures = (
+                torch.tensor(
+                    [r.sampling_params.temperature for r in reqs],
+                    dtype=torch.float,
+                    pin_memory=_pin,
+                )
+                .to(device, non_blocking=True)
+                .view(-1, 1)
             )
-            .to(device, non_blocking=True)
-            .view(-1, 1)
-        )
-        top_ps = torch.tensor(
-            [r.sampling_params.top_p for r in reqs],
-            dtype=torch.float,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
-        top_ks = torch.tensor(
-            [r.sampling_params.top_k for r in reqs],
-            dtype=torch.int32,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
-        min_ps = torch.tensor(
-            [r.sampling_params.min_p for r in reqs],
-            dtype=torch.float,
-            pin_memory=_pin,
-        ).to(device, non_blocking=True)
+            top_ps = torch.tensor(
+                [r.sampling_params.top_p for r in reqs],
+                dtype=torch.float,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
+            top_ks = torch.tensor(
+                [r.sampling_params.top_k for r in reqs],
+                dtype=torch.int32,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
+            min_ps = torch.tensor(
+                [r.sampling_params.min_p for r in reqs],
+                dtype=torch.float,
+                pin_memory=_pin,
+            ).to(device, non_blocking=True)
         sampling_seed = (
             torch.tensor(
                 [

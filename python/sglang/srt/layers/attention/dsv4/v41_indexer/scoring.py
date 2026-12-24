@@ -5,7 +5,8 @@ a selection back into pool slots."""
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
+import os
+from typing import TYPE_CHECKING, Iterator, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 import torch
@@ -175,15 +176,52 @@ def get_deep_gemm_decode_data(
     return DeepGEMMDecodeData(q_fp4, q_sf, weights, k_cache)
 
 
+def _dsv4_prefill_k_slots_fast_enabled() -> bool:
+    return os.getenv("SGLANG_OPT_DSV4_PREFILL_K_SLOTS_FAST", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def prefill_k_slots(
     *,
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
     seq_lens_cpu: List[int],
     ratio: int,
+    req_pool_indices_cpu: Optional[Union[torch.Tensor, Sequence[int]]] = None,
 ) -> torch.Tensor:
     """[columns] int64 index-K pool slot of each flattened-K column: request by
     request, the compressed positions visible at its newest token."""
+    if _dsv4_prefill_k_slots_fast_enabled():
+        if (
+            len(seq_lens_cpu) == 1
+            and req_pool_indices_cpu is not None
+            and len(req_pool_indices_cpu) >= 1
+        ):
+            row_idx = int(req_pool_indices_cpu[0])
+            n_cols = seq_lens_cpu[0] // ratio
+            if ratio == 1:
+                # Always materialize an owned snapshot independent of req_to_token.
+                return req_to_token[row_idx, :n_cols].to(torch.int64, copy=True)
+            return req_to_token[row_idx, : n_cols * ratio : ratio].to(torch.int64) // ratio
+        if ratio == 1:
+            device = req_pool_indices.device
+            lens_per_request = [int(s) for s in seq_lens_cpu]
+            columns = sum(lens_per_request)
+            starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
+            lens = async_h2d(lens_per_request, dtype=torch.int64, device=device)
+            starts_dev = async_h2d(starts, dtype=torch.int64, device=device)
+            request = torch.repeat_interleave(
+                torch.arange(len(lens_per_request), device=device),
+                lens,
+                output_size=columns,
+            )
+            position = torch.arange(columns, device=device) - starts_dev[request]
+            pool_rows = req_pool_indices.to(torch.int64)[request]
+            return req_to_token[pool_rows, position].to(torch.int64)
     device = req_pool_indices.device
     lens_per_request = [s // ratio for s in seq_lens_cpu]
     columns = sum(lens_per_request)
@@ -363,6 +401,9 @@ def prefill_requests(
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
+    if pos.numel() == 0:
+        inputs.reset_outputs()
+        return
     if req is None:
         # CP query rows are rank-local and remain grouped by request.
         assert inputs.rows_per_request is not None

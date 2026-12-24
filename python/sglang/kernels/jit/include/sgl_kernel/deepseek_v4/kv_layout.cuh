@@ -11,7 +11,9 @@
 #include <bit>
 #include <cstdint>
 #ifndef USE_ROCM
+#if !SGL_DSV4_SOFT_FP4 && defined(SGL_DSV4_HAS_CUDA_FP4_H)
 #include <cuda_fp4.h>
+#endif
 #include <cuda_fp8.h>
 #endif
 
@@ -225,7 +227,7 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
 #pragma unroll
   for (uint32_t i = 0; i < kVecSize / 2; ++i) {
     // IEEE division by the rounded scale, as the reference does; a reciprocal multiply could cross an e2m1 tie.
-#ifdef USE_ROCM
+#if SGL_DSV4_SOFT_FP4
     out[i] = static_cast<uint8_t>(fp4::e2m1x2_code({__fdiv_rn(v[2 * i], scale), __fdiv_rn(v[2 * i + 1], scale)}));
 #else
     out[i] = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(

@@ -172,6 +172,34 @@ MultimodalDataInputFormat = Union[
     MultimodalDataInputItem,
 ]
 
+# MetadataBuffers keeps bootstrap_room in a uint64 tensor (int64 on NPU), and
+# torch converts a Python int through int64 on the way in.
+_MAX_BOOTSTRAP_ROOM = 2**63 - 1
+
+
+def bootstrap_params_error(
+    *, bootstrap_room: Any = None, bootstrap_port: Any = None
+) -> Optional[str]:
+    """Why a PD bootstrap room or port is unusable, or None if it is usable."""
+    if bootstrap_room is not None and not (
+        _is_plain_int(bootstrap_room) and 0 <= bootstrap_room <= _MAX_BOOTSTRAP_ROOM
+    ):
+        return (
+            "bootstrap_room must be an integer in [0, 2**63 - 1], "
+            f"got {bootstrap_room!r}."
+        )
+    if bootstrap_port is not None and not (
+        _is_plain_int(bootstrap_port) and 1 <= bootstrap_port <= 65535
+    ):
+        return (
+            f"bootstrap_port must be an integer in [1, 65535], got {bootstrap_port!r}."
+        )
+    return None
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
 
 @dataclass
 class GenerateReqInput:
@@ -342,6 +370,8 @@ class GenerateReqInput:
 
     # For EPD-disaggregated inference
     need_wait_for_mm_inputs: Optional[bool] = None
+    # The encode dispatch's wire identity, independent of the reusable rid.
+    encoder_req_id: Optional[str] = None
     num_items_assigned: Optional[Dict[Modality, List[int]]] = None
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
@@ -440,9 +470,24 @@ class GenerateReqInput:
             self._normalize_batch_inputs()
 
         self._validate_rid_uniqueness()
+        # Again after the batch expansion, which offsets each sample's room.
+        self._validate_bootstrap_params()
+
+    def _validate_bootstrap_params(self):
+        """An out-of-range room fails the PD prefill scheduler on every rank
+        when it reaches the metadata buffer, not just this request."""
+        rooms = self.bootstrap_room
+        ports = self.bootstrap_port
+        for room in rooms if isinstance(rooms, list) else [rooms]:
+            if (error := bootstrap_params_error(bootstrap_room=room)) is not None:
+                raise ValueError(error)
+        for port in ports if isinstance(ports, list) else [ports]:
+            if (error := bootstrap_params_error(bootstrap_port=port)) is not None:
+                raise ValueError(error)
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        self._validate_bootstrap_params()
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
@@ -1177,6 +1222,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     sampling_logprobs_mode: SamplingLogprobsMode = "selected"
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
+    # The encode dispatch's wire identity, independent of the reusable rid.
+    encoder_req_id: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)
@@ -1967,6 +2014,13 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     is_pause: bool
 
 
+class EncoderRegistryUpdateReq(BaseReq, kw_only=True):
+    """Versioned encoder discovery snapshot from the router to tokenizer workers."""
+
+    version: int
+    urls: List[str]
+
+
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
     # The model path with the new weights
     model_path: str
@@ -2301,6 +2355,7 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
 
     error_msg: str
     error_code: int
+    encoder_req_id: Optional[str] = None
 
 
 class ActiveRanksOutput(BaseReq, kw_only=True):

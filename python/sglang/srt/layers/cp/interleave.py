@@ -28,8 +28,11 @@ After all-gather, tokens are restored to the original order:
 
 from __future__ import annotations
 
+import logging
+import numbers
+import os
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import torch
 
@@ -51,7 +54,181 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_forward, get_parallel
+
+logger = logging.getLogger(__name__)
+_SUB8_META_WARNED_REASONS: set[str] = set()
+
+
+def _h200_cp_sub8_graph_enabled() -> bool:
+    return os.getenv("SGLANG_OPT_H200_CP_SUB8_GRAPH", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_plain_int(val: Any) -> bool:
+    return isinstance(val, numbers.Integral) and not isinstance(val, bool)
+
+
+def _extract_nonneg_int_list(values: Any) -> Optional[List[int]]:
+    if values is None:
+        return None
+    if hasattr(values, "tolist"):
+        values = values.tolist()
+    if not isinstance(values, (list, tuple)) or len(values) == 0:
+        return None
+    if any(not _is_plain_int(x) or int(x) < 0 for x in values):
+        return None
+    return [int(x) for x in values]
+
+
+def _warn_sub8_metadata_invalid_once(reason: str) -> None:
+    if reason not in _SUB8_META_WARNED_REASONS:
+        _SUB8_META_WARNED_REASONS.add(reason)
+        logger.warning(
+            "Sub-8 CP graph rejected invalid CP metadata (%s); "
+            "falling back to non-CP/eager path.",
+            reason,
+        )
+
+
+def _validate_sub8_cp_metadata(
+    cp_meta: Any,
+    cp_size: int,
+    *,
+    expected_total: Optional[int] = None,
+) -> Tuple[Optional[List[int]], Optional[str]]:
+    """Validate Sub-8 interleave CP metadata completeness and conservation.
+
+    Requires explicit ``per_rank_logical_token`` (no silent fallback to padded
+    ``per_rank_actual_token``), exact length ``cp_size``, non-negative counts
+    summing to ``total_seq_lens`` (and ``expected_total`` if provided), and
+    uniform positive ``per_rank_actual_token`` covering every rank's logical
+    rows. Returns ``(logical_counts, None)`` on success or ``(None, reason)``.
+    """
+    if cp_meta is None:
+        return None, "attn_cp_metadata is None"
+    if not _is_plain_int(cp_size) or cp_size <= 1:
+        return None, f"invalid cp_size={cp_size!r}"
+    total = getattr(cp_meta, "total_seq_lens", None)
+    if not _is_plain_int(total) or not (0 < total < cp_size):
+        return (
+            None,
+            f"total_seq_lens={total!r} out of Sub-8 range (0, {cp_size})",
+        )
+    if expected_total is not None and total != expected_total:
+        return (
+            None,
+            f"total_seq_lens={total} != extend_seq_len={expected_total}",
+        )
+    logical = getattr(cp_meta, "per_rank_logical_token", None)
+    if not isinstance(logical, (list, tuple)) or len(logical) != cp_size:
+        return (
+            None,
+            f"per_rank_logical_token missing or len!={cp_size} "
+            f"(got {logical!r})",
+        )
+    if any(not _is_plain_int(v) or v < 0 for v in logical):
+        return (
+            None,
+            f"per_rank_logical_token contains non-int or negative entry: {logical!r}",
+        )
+    logical_list = [int(v) for v in logical]
+    if sum(logical_list) != total:
+        return (
+            None,
+            f"sum(per_rank_logical_token)={sum(logical_list)} != "
+            f"total_seq_lens={total}",
+        )
+    actual = getattr(cp_meta, "per_rank_actual_token", None)
+    if not isinstance(actual, (list, tuple)) or len(actual) != cp_size:
+        return (
+            None,
+            f"per_rank_actual_token missing or len!={cp_size} "
+            f"(got {actual!r})",
+        )
+    if any(not _is_plain_int(v) or v <= 0 for v in actual):
+        return (
+            None,
+            f"per_rank_actual_token contains non-positive entry: {actual!r}",
+        )
+    actual_list = [int(v) for v in actual]
+    if len(set(actual_list)) != 1:
+        return (
+            None,
+            f"per_rank_actual_token is non-uniform for captured graph rows: {actual_list!r}",
+        )
+    if any(actual_list[r] < logical_list[r] for r in range(cp_size)):
+        return (
+            None,
+            f"per_rank_actual_token={actual_list!r} < "
+            f"per_rank_logical_token={logical_list!r}",
+        )
+    max_rank_len = getattr(cp_meta, "max_rank_len", None)
+    if max_rank_len is not None:
+        if (
+            not isinstance(max_rank_len, (list, tuple))
+            or len(max_rank_len) != cp_size
+            or any(not _is_plain_int(v) for v in max_rank_len)
+            or [int(v) for v in max_rank_len] != actual_list
+        ):
+            return (
+                None,
+                f"max_rank_len={max_rank_len!r} inconsistent with "
+                f"per_rank_actual_token={actual_list!r}",
+            )
+    return logical_list, None
+
+
+def cp_sub8_local_logical_tokens(forward_batch) -> Optional[int]:
+    """Return this rank's logical (non-padding) CP token count when a Sub-8 CP
+    batch (``total_seq_lens < cp_size``) is active under
+    ``SGLANG_OPT_H200_CP_SUB8_GRAPH=1``, else ``None`` so ``SUB8=0`` and
+    standard ``N >= cp_size`` batches stay bit-for-bit untouched.
+
+    Fail-fast invariant: once Sub-8 CP is active (``total_seq_lens < cp_size``),
+    missing or corrupted metadata MUST raise rather than silently returning
+    ``None`` and skipping empty-rank zeroing/early-return protection.
+    """
+    if not _h200_cp_sub8_graph_enabled():
+        return None
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    cp_rank = parallel.attn_cp_rank
+    cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+    if cp_meta is None:
+        forward_mode = getattr(forward_batch, "forward_mode", None)
+        extend_lens = _extract_nonneg_int_list(
+            getattr(forward_batch, "extend_seq_lens_cpu", None)
+        )
+        if (
+            forward_mode is not None
+            and forward_mode.is_context_parallel_extend()
+            and extend_lens is not None
+            and 0 < sum(extend_lens) < cp_size
+        ):
+            raise RuntimeError(
+                "Sub-8 CP route is active without attn_cp_metadata; "
+                "refusing to skip empty-rank zeroing."
+            )
+        return None
+    total = getattr(cp_meta, "total_seq_lens", None)
+    if _is_plain_int(total) and total >= cp_size:
+        return None
+    logical, reason = _validate_sub8_cp_metadata(cp_meta, cp_size)
+    if logical is None:
+        raise RuntimeError(
+            f"Invalid Sub-8 CP metadata during active CP forward ({reason}); "
+            "refusing to skip empty-rank protection."
+        )
+    if not _is_plain_int(cp_rank) or not (0 <= cp_rank < cp_size):
+        raise RuntimeError(
+            f"Invalid attn_cp_rank={cp_rank!r} for Sub-8 cp_size={cp_size}."
+        )
+    return logical[cp_rank]
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -83,6 +260,66 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # Only sequence-dependent graph segments use this capacity. Eager cache
     # operations and gathers must continue using total_seq_lens (live tokens).
     graph_num_tokens: Optional[int] = None
+
+
+def interleave_gather_layout(
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    local_rows: int,
+) -> Tuple[int, int]:
+    """(rows this rank sends, rows per rank slot) of an interleave CP all-gather of
+    ``local_rows``-row shards; a slot is zero-padded past the rows sent."""
+    total_tokens = int(metadata.total_seq_lens)
+    if total_tokens < 0:
+        raise RuntimeError(
+            f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
+        )
+
+    logical_rank_lens = (
+        metadata.per_rank_logical_token or metadata.per_rank_actual_token
+    )
+    local_logical_len = logical_rank_lens[cp_rank]
+    if local_rows < local_logical_len:
+        raise RuntimeError(
+            "Interleave CP gather received an unexpected local token count: "
+            f"rank={cp_rank}, got={local_rows}, "
+            f"expected_at_least={local_logical_len}, "
+            f"total={total_tokens}, cp_size={cp_size}."
+        )
+    return local_logical_len, max(metadata.per_rank_actual_token)
+
+
+def interleave_global_order(
+    gathered: torch.Tensor,
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_size: int,
+    physical_rank_len: int,
+) -> torch.Tensor:
+    """The rank-major gather of interleave_gather_layout's slots in global token order."""
+    if metadata.gather_index is not None:
+        return gathered.index_select(0, metadata.gather_index)
+
+    total_tokens = int(metadata.total_seq_lens)
+    # Equal per-rank lengths: one interleave copy restores the original
+    # token order; cheaper than the index_select fallback below.
+    actual = metadata.per_rank_actual_token
+    if total_tokens == cp_size * physical_rank_len and all(
+        int(n) == physical_rank_len for n in actual
+    ):
+        return (
+            gathered.view(cp_size, physical_rank_len, *gathered.shape[1:])
+            .transpose(0, 1)
+            .reshape(total_tokens, *gathered.shape[1:])
+        )
+
+    flat_indices = torch.arange(total_tokens, device=gathered.device)
+    gather_indices = (
+        flat_indices % cp_size
+    ) * physical_rank_len + flat_indices // cp_size
+    return gathered.index_select(0, gather_indices)
 
 
 def is_interleave_extend(forward_batch):
@@ -171,8 +408,65 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if not forward_batch.forward_mode.is_context_parallel_extend():
             return False
         cp_size = self.cp_size
-        seq_len = sum(forward_batch.extend_seq_lens_cpu)
-        return seq_len > 0 and seq_len >= cp_size and cp_size > 1
+        extend_lens = _extract_nonneg_int_list(
+            getattr(forward_batch, "extend_seq_lens_cpu", None)
+        )
+        if extend_lens is None:
+            return False
+        seq_len = sum(extend_lens)
+        if seq_len > 0 and seq_len >= cp_size and cp_size > 1:
+            return True
+        if not (0 < seq_len < cp_size and cp_size > 1 and _h200_cp_sub8_graph_enabled()):
+            return False
+        if not _is_plain_int(num_tokens) or int(num_tokens) < seq_len:
+            _warn_sub8_metadata_invalid_once(
+                f"num_tokens={num_tokens!r} < extend_seq_len={seq_len}"
+            )
+            return False
+        # When attn_cp_metadata has already been populated (e.g. post-prepare or
+        # late-layer tail / legacy builders), require full Sub-8 metadata
+        # completeness and conservation before allowing CP execution.
+        cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if cp_meta is not None:
+            _, reason = _validate_sub8_cp_metadata(
+                cp_meta, cp_size, expected_total=seq_len
+            )
+            if reason is not None:
+                _warn_sub8_metadata_invalid_once(reason)
+                return False
+        # Sub-8 CP graph route: strictly pure EXTEND on SM90 DeepSeek-V4.1
+        # CP==TP prefill-capable workers with prefill_graph + SM90 indexer
+        # enabled and no DP attention, PP>1, attn_tp>1, MoE A2A, SP, DSA
+        # layer-split, or encoder SWA replay. Ranks >= seq_len hold 0 logical
+        # tokens and reuse the pre-captured HEAD rows=cp_size / TAIL rows=1 graphs.
+        if forward_batch.forward_mode.name != "EXTEND":
+            return False
+        if getattr(forward_batch, "encoder_swa_replay", False):
+            return False
+        parallel = get_parallel()
+        if (
+            parallel.attn_tp_size != 1
+            or parallel.attn_dp_size != 1
+            or parallel.pp_size != 1
+            or parallel.tp_size != cp_size
+            or getattr(parallel, "enable_cp_tp_group_sharing", False)
+            or getattr(parallel, "enable_dsa_cache_layer_split", False)
+        ):
+            return False
+        if get_disagg().disaggregation_mode == "decode":
+            return False
+        if get_forward().sp_active:
+            return False
+        from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+        from sglang.srt.layers.moe import get_moe_a2a_backend
+
+        if not (
+            dsv41_sm90_on("prefill_graph")
+            and dsv41_sm90_on("indexer")
+            and get_moe_a2a_backend().is_none()
+        ):
+            return False
+        return True
 
     def build_metadata(
         self,
@@ -280,25 +574,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
 
-        total_tokens = int(metadata.total_seq_lens)
-        if total_tokens < 0:
-            raise RuntimeError(
-                f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
-            )
-
-        logical_rank_lens = (
-            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        local_logical_len, physical_rank_len = interleave_gather_layout(
+            metadata, cp_rank=self.cp_rank, cp_size=self.cp_size, local_rows=x.shape[0]
         )
-        local_logical_len = logical_rank_lens[self.cp_rank]
-        if x.shape[0] < local_logical_len:
-            raise RuntimeError(
-                "Interleave CP gather received an unexpected local token count: "
-                f"rank={self.cp_rank}, got={x.shape[0]}, "
-                f"expected_at_least={local_logical_len}, "
-                f"total={total_tokens}, cp_size={self.cp_size}."
-            )
-
-        physical_rank_len = max(metadata.per_rank_actual_token)
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
@@ -315,27 +593,12 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         ):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
         attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
-
-        if metadata.gather_index is not None:
-            return gathered.index_select(0, metadata.gather_index)
-
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
-            return (
-                gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
-                .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
-            )
-
-        flat_indices = torch.arange(total_tokens, device=x.device)
-        gather_indices = (
-            flat_indices % self.cp_size
-        ) * physical_rank_len + flat_indices // self.cp_size
-        return gathered.index_select(0, gather_indices)
+        return interleave_global_order(
+            gathered,
+            metadata,
+            cp_size=self.cp_size,
+            physical_rank_len=physical_rank_len,
+        )
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA]

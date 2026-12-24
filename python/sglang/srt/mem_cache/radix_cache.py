@@ -23,9 +23,11 @@ The radix tree data structure for managing the KV cache.
 
 import heapq
 import logging
+import os
 import sys
 import time
 from array import array
+from sglang.srt.environ import envs
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
@@ -54,6 +56,15 @@ from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
+
+
+def _radix_o1_key_walk_enabled() -> bool:
+    return os.getenv("SGLANG_OPT_RADIX_O1_KEY_WALK", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 class RadixKey:
@@ -147,7 +158,26 @@ class RadixKey:
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
+        cur_len = len(self)
+        aligned_len = cur_len // page_size * page_size
+        if _radix_o1_key_walk_enabled():
+            if aligned_len == cur_len:
+                return self
+            if aligned_len == 0:
+                return RadixKey(
+                    array("q"),
+                    self.extra_key,
+                    is_bigram=self.is_bigram,
+                    cache_salt=self.cache_salt,
+                )
+            new_limit = aligned_len + 1 if self.is_bigram else aligned_len
+            return RadixKey(
+                self.token_ids,
+                self.extra_key,
+                is_bigram=self.is_bigram,
+                limit=new_limit,
+                cache_salt=self.cache_salt,
+            )
         return self[:aligned_len]
 
     def maybe_to_bigram_view(
@@ -194,21 +224,33 @@ class RadixKey:
         # windows (one C-level slice compare each), then binary-search the window
         # holding the divergence -- no per-token Python loop on long shared prefixes.
         matched_tokens = n
-        lo = 0
-        step = 1
-        while lo < n:
-            hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
-                while hi - lo > 1:
-                    mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
-                        lo = mid
-                    else:
-                        hi = mid
-                matched_tokens = lo
-                break
-            lo = hi
-            step *= 2
+        if (
+            _radix_o1_key_walk_enabled()
+            and n > 0
+            and t0[n - 1] == t1[offset + n - 1]
+            and (
+                (t0 == t1[offset : offset + n])
+                if n == len(t0)
+                else (t0[:n] == t1[offset : offset + n])
+            )
+        ):
+            matched_tokens = n
+        else:
+            lo = 0
+            step = 1
+            while lo < n:
+                hi = lo + step if lo + step < n else n
+                if t0[lo:hi] != t1[offset + lo : offset + hi]:
+                    while hi - lo > 1:
+                        mid = (lo + hi) // 2
+                        if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                            lo = mid
+                        else:
+                            hi = mid
+                    matched_tokens = lo
+                    break
+                lo = hi
+                step *= 2
 
         if self.is_bigram:
             matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
@@ -238,10 +280,15 @@ class RadixKey:
                 plain = tuple(
                     (t[j], t[j + 1]) for j in range(offset, offset + page_size)
                 )
+        elif page_size == 1:
+            plain = t[offset]
+        elif envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get():
+            if isinstance(t, array) and t.typecode == "q":
+                plain = memoryview(t)[offset : offset + page_size].tobytes()
+            else:
+                plain = array("q", t[offset : offset + page_size]).tobytes()
         else:
-            plain = (
-                t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
-            )
+            plain = tuple(t[offset : offset + page_size])
         if self.cache_salt is not None:
             return ((self.extra_key, self.cache_salt), plain)
         return plain if self.extra_key is None else (self.extra_key, plain)
@@ -720,6 +767,51 @@ class RadixCache(BasePrefixCache):
         if len(key) == 0:
             return 0, node
 
+        if _radix_o1_key_walk_enabled():
+            key_len = len(key)
+            key_offset = 0
+            child_key = key.child_key_at(key_offset, self.page_size)
+            total_prefix_length = 0
+            while key_offset < key_len and child_key in node.children.keys():
+                node = node.children[child_key]
+                node.last_access_time = access_time
+                prefix_len = node.key.match_at(
+                    key, key_offset, page_size=self.page_size
+                )
+                total_prefix_length += prefix_len
+                key_offset += prefix_len
+                value = value[prefix_len:]
+
+                if prefix_len < len(node.key):
+                    new_node = self._split_node(node.key, node, prefix_len)
+                    new_node.priority = max(new_node.priority, priority)
+                    node = new_node
+                else:
+                    node.priority = max(node.priority, priority)
+                # Nodes this request already inserted were counted back then.
+                if total_prefix_length > inserted_len:
+                    self._inc_hit_count(node)
+                if key_offset < key_len:
+                    child_key = key.child_key_at(key_offset, self.page_size)
+
+            if key_offset < key_len:
+                new_node = TreeNode(priority=priority)
+                new_node.parent = node
+                # Materialize a standalone copy of only the newly inserted suffix so
+                # tree nodes never alias a mutable caller buffer.
+                new_node.key = key[key_offset:]
+                new_node.value = value.clone()
+                if total_prefix_length + len(new_node.key) > inserted_len:
+                    self._inc_hit_count(new_node)
+                node.children[child_key] = new_node
+                self.evictable_size_ += len(new_node.key)
+                self._update_leaf_status(node)
+                self._update_leaf_status(new_node)
+                # Hash will be computed lazily during event emission
+                self.kv_events.record_store(new_node)
+                node = new_node
+            return total_prefix_length, node
+
         child_key = key.child_key(self.page_size)
 
         total_prefix_length = 0
@@ -746,7 +838,7 @@ class RadixCache(BasePrefixCache):
         if len(key):
             new_node = TreeNode(priority=priority)
             new_node.parent = node
-            new_node.key = key
+            new_node.key = key[:] if key.limit is not None else key
             new_node.value = value.clone()
             if total_prefix_length + len(key) > inserted_len:
                 self._inc_hit_count(new_node)

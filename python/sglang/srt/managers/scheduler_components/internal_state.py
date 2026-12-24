@@ -54,6 +54,7 @@ class SchedulerInternalStateController:
             self._add_speculative,
             self._add_step_times,
             self._add_rust_server,
+            self._add_prefill_graph,
             self._add_env_vars,
         ):
             contribute(state)
@@ -141,6 +142,22 @@ class SchedulerInternalStateController:
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():
             state["env_vars"] = exportable_env_vars()
 
+    def _get_prefill_graph_runner(self) -> Any:
+        tp_worker = getattr(self.scheduler, "tp_worker", None)
+        model_runner = getattr(tp_worker, "model_runner", None)
+        model = getattr(model_runner, "model", None)
+        inner = getattr(model, "model", model)
+        return getattr(inner, "prefill_graph", None)
+
+    def _add_prefill_graph(self, state: Dict[str, Any]) -> None:
+        runner = self._get_prefill_graph_runner()
+        status_fn = getattr(runner, "padded_head_status", None)
+        if callable(status_fn):
+            state["dsv4_prefill_graph_padded_head"] = status_fn()
+        tail_status_fn = getattr(runner, "padded_tail_status", None)
+        if callable(tail_status_fn):
+            state["dsv4_prefill_graph_padded_tail"] = tail_status_fn()
+
     # ------------------------------------------------------------------ update
 
     def set_internal_state(self, recv_req: SetInternalStateReq):
@@ -181,6 +198,18 @@ class SchedulerInternalStateController:
             ),
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
+            ),
+            "dsv4_prefill_graph_precapture_mode": _UpdateHandler(
+                self._validate_prefill_graph_precapture_mode,
+                self._apply_prefill_graph_precapture_mode,
+            ),
+            "dsv4_prefill_graph_tail_precapture_mode": _UpdateHandler(
+                self._validate_prefill_graph_tail_precapture_mode,
+                self._apply_prefill_graph_tail_precapture_mode,
+            ),
+            "dsv4_prefill_graph_tail_precapture_target": _UpdateHandler(
+                self._validate_prefill_graph_tail_precapture_target,
+                self._apply_prefill_graph_tail_precapture_target,
             ),
         }
 
@@ -237,6 +266,65 @@ class SchedulerInternalStateController:
             self.scheduler.draft_worker, command
         ):
             raise UpdateRejected(f"{key} requires a DSpark draft worker.")
+
+    def _validate_prefill_graph_precapture_mode(self, key: str, value: Any) -> None:
+        if not (isinstance(value, bool) or (isinstance(value, int) and value in (0, 1))):
+            raise UpdateRejected(
+                f"{key} must be bool or 0/1 int, got {value!r} ({type(value).__name__})."
+            )
+        runner = self._get_prefill_graph_runner()
+        if runner is None or not hasattr(runner, "set_padded_head_precapture_mode"):
+            raise UpdateRejected(
+                f"{key} requires a DeepSeek-V4 PrefillGraphRunner on this worker."
+            )
+
+    def _apply_prefill_graph_precapture_mode(self, key: str, value: Any) -> None:
+        runner = self._get_prefill_graph_runner()
+        if runner is not None:
+            runner.set_padded_head_precapture_mode(bool(value))
+
+    def _validate_prefill_graph_tail_precapture_mode(
+        self, key: str, value: Any
+    ) -> None:
+        if not (isinstance(value, bool) or (isinstance(value, int) and value in (0, 1))):
+            raise UpdateRejected(
+                f"{key} must be bool or 0/1 int, got {value!r} ({type(value).__name__})."
+            )
+        runner = self._get_prefill_graph_runner()
+        if runner is None or not hasattr(runner, "set_padded_tail_precapture_mode"):
+            raise UpdateRejected(
+                f"{key} requires a DeepSeek-V4 PrefillGraphRunner on this worker."
+            )
+
+    def _apply_prefill_graph_tail_precapture_mode(self, key: str, value: Any) -> None:
+        runner = self._get_prefill_graph_runner()
+        if runner is not None:
+            runner.set_padded_tail_precapture_mode(bool(value))
+
+    def _validate_prefill_graph_tail_precapture_target(
+        self, key: str, value: Any
+    ) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise UpdateRejected(
+                f"{key} must be non-negative int, got {value!r} ({type(value).__name__})."
+            )
+        runner = self._get_prefill_graph_runner()
+        if runner is None or not hasattr(runner, "set_padded_tail_precapture_target"):
+            raise UpdateRejected(
+                f"{key} requires a DeepSeek-V4 PrefillGraphRunner on this worker."
+            )
+        if value > 0 and value not in getattr(runner, "padded_tail_buckets", ()):
+            raise UpdateRejected(
+                f"{key}={value} is not in configured padded_tail_buckets="
+                f"{list(getattr(runner, 'padded_tail_buckets', ()))}"
+            )
+
+    def _apply_prefill_graph_tail_precapture_target(
+        self, key: str, value: Any
+    ) -> None:
+        runner = self._get_prefill_graph_runner()
+        if runner is not None:
+            runner.set_padded_tail_precapture_target(int(value))
 
     # ------------------------------------------------------------------ shared
 

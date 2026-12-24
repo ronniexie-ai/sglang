@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -9,6 +10,8 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -112,6 +115,12 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 
+def _dp8_static_epilogue_enabled() -> bool:
+    return os.getenv(
+        "SGLANG_OPT_DSV41_DSPARK_DP8_STATIC_EPILOGUE", "0"
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
 @runtime_checkable
 class _SupportsDSparkTargetHiddenProjection(Protocol):
     def set_dspark_target_hidden_projector(
@@ -161,6 +170,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     _sampling_accept_graph = None
     _rejection_noise = None
+    _target_logits_processor = None
     _sim_draw_ahead = False
     num_sim_draws_ahead = 0
     _prepare_inputs_once = False
@@ -248,6 +258,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # target pads its embedding (e.g. Inkling true vocab 200058, padded
         # 201024, mask 200064), else the plain vocab size.
         target_model_config = self.target_worker.model_runner.model_config
+        self._vocab_size = int(target_model_config.vocab_size)
         target_embed_rows = (
             getattr(target_model_config.hf_text_config, "padded_vocab_size", None)
             or target_model_config.vocab_size
@@ -397,11 +408,23 @@ class DSparkWorkerV2(BaseSpecWorker):
             and torch.device(self.device).type == "cuda"
             else None
         )
+        attn_dp_enabled = get_parallel().attn_dp_enabled
+        dp8_static_epilogue = (
+            attn_dp_enabled
+            and _dp8_static_epilogue_enabled()
+            and target_is_dsv41
+            and self._verify_planner.mode_value == "static"
+            and self._draft_is_moe
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+            and not get_memory().enable_unified_memory
+            and get_exec().kernel.dsv4_attn_backend != "trtllm"
+        )
         static_epilogue_supported = (
             target_is_dsv41
             and self._verify_planner.mode_value == "static"
             and self._draft_is_moe
-            and not get_parallel().attn_dp_enabled
+            and (not attn_dp_enabled or dp8_static_epilogue)
             and get_parallel().pp_size == 1
         )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
@@ -427,8 +450,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ),
                 post_fold=(
                     static_epilogue_supported
+                    and not attn_dp_enabled
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                 ),
+                fold_block_accept_lens=dp8_static_epilogue,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -439,11 +464,20 @@ class DSparkWorkerV2(BaseSpecWorker):
                     kv_injector=self._kv_injector,
                     resolve_engram_hasher=(
                         (
-                            lambda: (
-                                self.model_runner.ngram_embedding_manager.engram_hasher
+                            lambda: getattr(
+                                getattr(
+                                    self.model_runner,
+                                    "ngram_embedding_manager",
+                                    None,
+                                ),
+                                "engram_hasher",
+                                None,
                             )
                         )
-                        if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                        if (
+                            envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                            or dp8_static_epilogue
+                        )
                         else None
                     ),
                 ),
@@ -451,6 +485,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.capture_tail_hooks.append(
                 self._verify_epilogue.capture_hook
             )
+            if dp8_static_epilogue and static_epilogue_supported and get_parallel().tp_rank == 0:
+                logger.info(
+                    "DSpark DP8 static verify epilogue enabled "
+                    "(SGLANG_OPT_DSV41_DSPARK_DP8_STATIC_EPILOGUE=1; "
+                    "engram_fold=on, post_fold=off, fused_accept_tail=%s).",
+                    envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
+                )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -487,6 +528,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{self._simulate_acc_len}."
             )
 
+        self._target_logits_processor = self._maybe_defer_verify_gather()
         self._verify_executor = TargetVerifyExecutor(
             target_worker=self.target_worker,
             gamma=self.gamma,
@@ -499,6 +541,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_correct_len=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            target_logits_processor=self._target_logits_processor,
         )
 
         self._forced_budget_frac: Optional[float] = None
@@ -515,6 +558,35 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if self._is_pd_prefill and not self._draft_is_moe:
             self.draft_model.prune_to_ctx_kv_injection()
+
+    def _maybe_defer_verify_gather(self) -> Optional[LogitsProcessor]:
+        """dsv41_sm90 decode: static target-verify logits stay vocab shards, the
+        folded greedy accept argmaxes them in-graph and other steps gather them.
+        Runs before the target graphs are captured; None keeps the full gather."""
+        epilogue = self._verify_epilogue
+        if (
+            not dsv41_sm90_on("decode")
+            or epilogue is None
+            or self._verify_planner.mode_value != "static"
+            # Both read the full logits inside a graph.
+            or epilogue.simulate_fold
+            or self._sampling_accept_graph is not None
+            # Both argmax the logits of folded steps on the host.
+            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            or envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        ):
+            return None
+        target_model = self.model_runner.model
+        processor = target_model.logits_processor
+        if not processor.defer_plain_verify_gather(
+            unwrap_lora_layer(target_model.lm_head),
+            prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
+        ):
+            return None
+        epilogue.vocab_shard_argmax = processor.deferred_argmax
+        if get_parallel().tp_rank == 0:
+            logger.info("DSpark verify: vocab-sharded greedy accept in the graph.")
+        return processor
 
     def _resolve_target_embed_tokens(self, target_model):
         if hasattr(target_model, "get_input_embeddings"):
@@ -823,10 +895,49 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
         placement = self._kv_injector.place_prefill(batch)
+        extend_position_info = None
+        if (
+            envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get()
+            and batch.forward_mode.is_extend_without_speculative()
+            and not self.target_worker.is_dllm()
+            and not getattr(
+                self.target_worker.model_runner.model_config,
+                "model_is_mrope",
+                False,
+            )
+            and (
+                batch.spec_info is None
+                or getattr(batch.spec_info, "positions", None) is None
+            )
+            and placement.extend_start_loc is not None
+            and batch.extend_num_tokens is not None
+            and batch.extend_lens is not None
+            and placement.positions.shape == (batch.extend_num_tokens,)
+            and placement.extend_start_loc.shape == (len(batch.extend_lens),)
+            and placement.positions.device == placement.extend_start_loc.device
+            and placement.positions.device.type
+            == torch.device(self.target_worker.device).type
+            and (
+                batch.out_cache_loc is None
+                or placement.positions.device == batch.out_cache_loc.device
+            )
+            and placement.positions.dtype == torch.int64
+            and placement.extend_start_loc.dtype == torch.int32
+        ):
+            extend_position_info = (
+                placement.positions,
+                placement.extend_start_loc,
+                None,
+            )
+        target_kwargs = {
+            "pp_proxy_tensors": pp_proxy_tensors,
+            "capture_hidden_mode": CaptureHiddenMode.FULL,
+        }
+        if extend_position_info is not None:
+            target_kwargs["extend_position_info"] = extend_position_info
         batch_output = self.target_worker.forward_batch_generation(
             batch,
-            pp_proxy_tensors=pp_proxy_tensors,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
+            **target_kwargs,
         )
         # BCG replay skips model-side Python, so re-evaluate the same pure predicate.
         target_hidden_is_projected = (
@@ -886,6 +997,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch_output.next_draft_input = make_next_draft_input(
             bonus_tokens=next_token_ids,
             new_seq_lens=new_seq_lens,
+            vocab_size=self._vocab_size,
         )
         return batch_output
 
@@ -923,6 +1035,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         next_draft_input = make_next_draft_input(
             bonus_tokens=torch.empty((0,), device=self.device, dtype=torch.int64),
             new_seq_lens=torch.empty((0,), device=self.device, dtype=torch.int64),
+            vocab_size=self._vocab_size,
         )
         if on_publish is not None:
             on_publish(next_draft_input.new_seq_lens)
@@ -1172,6 +1285,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
                     sampling_info=sampling_info,
+                    # Only the folded greedy accept reads no full logits.
+                    keep_vocab_shard=fold_eligible and not batch.return_logprob,
                 )
                 hidden_strided = None
         logits_output = target_verify.logits_output
@@ -1195,6 +1310,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        if (
+            self._target_logits_processor is not None
+            and logits_output.next_token_logits is None
+            and not folded_accept
+        ):
+            raise RuntimeError(
+                "DSpark verify dropped the vocab-shard logits of an unfolded accept."
+            )
         region_accept = None
         if (
             not folded_accept
@@ -1207,8 +1330,30 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         ):
+            _decode_runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            _runner_bs = getattr(_decode_runner, "bs", None)
+            _runner_buffers = getattr(_decode_runner, "buffers", None)
+            _buf_seq_lens = getattr(_runner_buffers, "seq_lens", None)
+            _buf_out_cache_loc = getattr(_runner_buffers, "out_cache_loc", None)
             region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=logits_output.next_token_logits
+                bs=bs,
+                target_logits=logits_output.next_token_logits,
+                target_hidden=logits_output.hidden_states,
+                replayed_bs=(
+                    _runner_bs
+                    if isinstance(_runner_bs, int) and _runner_bs > 0
+                    else None
+                ),
+                static_seq_lens_ptr=(
+                    _buf_seq_lens.data_ptr()
+                    if isinstance(_buf_seq_lens, torch.Tensor)
+                    else None
+                ),
+                static_out_cache_loc_ptr=(
+                    _buf_out_cache_loc.data_ptr()
+                    if isinstance(_buf_out_cache_loc, torch.Tensor)
+                    else None
+                ),
             )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
@@ -1324,6 +1469,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         next_draft_input = make_next_draft_input(
             bonus_tokens=accept.bonus,
             new_seq_lens=accept.new_seq_lens,
+            vocab_size=self._vocab_size,
         )
         if relay is not None:
             relay.published_bonus = next_draft_input.bonus_tokens
@@ -1341,6 +1487,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
+            persistent_result_copy_owner=epilogue if graph_accept else None,
         )
 
     def _sampling_graph_eligible(

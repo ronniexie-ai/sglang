@@ -6,7 +6,17 @@ import triton.language as tl
 
 from sglang.kernels.jit.utils import get_jit_cuda_arch, is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    FastTritonKernelCache,
+    device_index_of,
+    fast_launch_active,
+    int_spec,
+    is_current_stream_capturing,
+    ptr_spec,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+
+_DEQUANT_K_PAGED_FAST_CACHE = FastTritonKernelCache("_dequantize_k_cache_paged_kernel")
 from sglang.srt.utils import is_gfx95_supported
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
@@ -76,6 +86,76 @@ def dequantize_k_cache_paged_dsv4(
         assert out.dtype == torch.bfloat16
 
     tokens_per_prog = 4
+    if num_tokens > 0 and fast_launch_active():
+        dev = device_index_of(quant_k_cache)
+        if dev >= 0:
+            grid = ((num_tokens + tokens_per_prog - 1) // tokens_per_prog,)
+            out_s0 = out.stride(0)
+            params = (
+                out,
+                buf_fp8,
+                buf_bf16,
+                buf_uint8,
+                page_table_1_flattened,
+                out_s0,
+                num_tokens,
+                bytes_per_page,
+                page_size,
+                DIM_NOPE,
+                DIM_ROPE,
+                TILE_SIZE,
+                NUM_SCALE_TILES,
+                NOPE_ROPE_BYTES,
+                PADDED_SCALE_PER_TOKEN,
+                s_offset_bytes,
+                tokens_per_prog,
+            )
+            key = (
+                dev,
+                ptr_spec(out, dev),
+                ptr_spec(buf_fp8, dev),
+                ptr_spec(buf_bf16, dev),
+                ptr_spec(buf_uint8, dev),
+                ptr_spec(page_table_1_flattened, dev),
+                int_spec(out_s0),
+                int_spec(num_tokens),
+                bytes_per_page,
+                page_size,
+                DIM_NOPE,
+                DIM_ROPE,
+                TILE_SIZE,
+                NUM_SCALE_TILES,
+                NOPE_ROPE_BYTES,
+                PADDED_SCALE_PER_TOKEN,
+                s_offset_bytes,
+                tokens_per_prog,
+            )
+            if _DEQUANT_K_PAGED_FAST_CACHE.try_launch(grid, dev, key, params):
+                return out
+            capturing = is_current_stream_capturing()
+            compiled = _dequantize_k_cache_paged_kernel[grid](
+                out,
+                buf_fp8,
+                buf_bf16,
+                buf_uint8,
+                page_table_1_flattened,
+                out_s0,
+                num_tokens,
+                BYTES_PER_PAGE=bytes_per_page,
+                PAGE_SIZE=page_size,
+                DIM_NOPE=DIM_NOPE,
+                DIM_ROPE=DIM_ROPE,
+                TILE_SIZE=TILE_SIZE,
+                NUM_SCALE_TILES=NUM_SCALE_TILES,
+                NOPE_ROPE_BYTES=NOPE_ROPE_BYTES,
+                PADDED_SCALE_PER_TOKEN=PADDED_SCALE_PER_TOKEN,
+                S_OFFSET_BYTES=s_offset_bytes,
+                TOKENS_PER_PROG=tokens_per_prog,
+            )
+            _DEQUANT_K_PAGED_FAST_CACHE.record(
+                _dequantize_k_cache_paged_kernel, dev, key, params, compiled, capturing
+            )
+            return out
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
         out,
         buf_fp8,

@@ -266,7 +266,7 @@ class AnthropicThinkingParam(BaseModel):
     * ``enabled`` requires ``budget_tokens`` (≥1024) and accepts
       ``display``.
     * ``disabled`` accepts no other fields.
-    * ``adaptive`` (Claude 4.7) accepts ``display`` but not
+    * ``adaptive`` (Anthropic API 4.7) accepts ``display`` but not
       ``budget_tokens``.
 
     The serving layer treats ``adaptive`` identically to ``enabled``
@@ -316,7 +316,7 @@ class AnthropicThinkingParam(BaseModel):
 
 
 class AnthropicTaskBudget(BaseModel):
-    """Claude 4.7 ``output_config.task_budget`` — soft hint, not a hard cap.
+    """Anthropic API 4.7 ``output_config.task_budget`` — soft hint, not a hard cap.
 
     Mirrors ``BetaTokenTaskBudgetParam`` in the Anthropic SDK: ``total``
     and ``type`` are required; ``remaining`` is the client-tracked
@@ -335,7 +335,7 @@ class AnthropicJSONOutputFormat(BaseModel):
 
 
 class AnthropicOutputConfig(BaseModel):
-    """Claude 4.7 ``output_config`` block.
+    """Anthropic API 4.7 ``output_config`` block.
 
     ``effort`` maps to the OpenAI ``reasoning_effort`` knob (``xhigh`` →
     ``max`` because the OpenAI Literal does not include ``xhigh``).
@@ -356,7 +356,7 @@ class AnthropicCountTokensRequest(BaseModel):
     thinking: Optional[AnthropicThinkingParam] = None
     tool_choice: Optional[AnthropicToolChoice] = None
     tools: Optional[list[AnthropicTool]] = None
-    # Claude 4.7 / SDK-compatibility fields; betas is accepted but ignored.
+    # Anthropic API 4.7 / SDK-compatibility fields; betas is accepted but ignored.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
 
@@ -383,7 +383,7 @@ class AnthropicMessagesRequest(PDRoutingFields):
     tools: Optional[list[AnthropicTool]] = None
     top_k: Optional[int] = None
     top_p: Optional[float] = None
-    # Claude 4.7 fields. The Anthropic SDK / Claude Code attach these even
+    # Anthropic API 4.7 fields. Anthropic SDK clients attach these even
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None

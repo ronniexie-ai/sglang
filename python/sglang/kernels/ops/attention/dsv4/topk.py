@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Optional
+import os
+import sys
+from typing import Callable, Optional
 
 import torch
 
@@ -30,6 +32,195 @@ def _jit_topk_v1_module():
 
 @cache_once
 def _jit_topk_v2_module():
+    return _load_topk_v2_module(det_ties=False)
+
+
+@cache_once
+def _jit_topk_v2_det_ties_module():
+    return _load_topk_v2_module(det_ties=True)
+
+
+_BF16_TOPK_MODE_ENV = "SGLANG_OPT_H200_INDEXER_BF16_TOPK_MODE"
+_BF16_TOPK_MODE_WHITELIST = frozenset({"off", "bf16_13", "bf16_14"})
+# Batch 8/9 H200 silicon crossover: <=64K regresses on BF16, while >=128K wins
+# cleanly (recommended production mode: bf16_14; bf16_13 remains whitelisted).
+BF16_TOPK_MIN_SEQ_LEN = 131072
+
+
+def parse_bf16_topk_mode(raw: Optional[str]) -> str:
+    """Validate and canonicalize Wave 7.2 native BF16 Top-K mode (strict whitelist).
+
+    Default is 'off'. Recommended enabled mode is 'bf16_14' (also selected by
+    boolean truthy values '1'/'true'/'yes'/'on'); 'bf16_13' remains whitelisted
+    for explicit opt-in.
+
+    IEEE-754 numeric contract for native BF16 Top-K v3:
+      - Signed-zero: -0.0 is canonicalized to +0.0 (exact IEEE-754 equality;
+        under det_ties=True, -0.0 and +0.0 break ties by lowest column index).
+      - +inf: upper bound uses qNaN above +inf without upper-bin overflow.
+      - NaN: all NaNs map below -inf and never enter selection on long rows
+        (seq_len > topk); when fewer than topk valid non-NaN candidates exist,
+        remaining slots receive literal -1 (bypassing out_offsets) with zero
+        duplicate valid indices. Short rows (seq_len <= topk) follow stock
+        index enumeration and rely on finalize_prefill_topk for NaN masking.
+    """
+    if raw is None:
+        return "off"
+    val = raw.strip().lower()
+    if val in ("", "0", "false", "no", "none", "off"):
+        return "off"
+    if val in ("1", "true", "yes", "on", "bf16_14"):
+        return "bf16_14"
+    if val == "bf16_13":
+        return "bf16_13"
+    raise ValueError(
+        f"Invalid {_BF16_TOPK_MODE_ENV}={raw!r}; allowed values are "
+        f"{sorted(_BF16_TOPK_MODE_WHITELIST)} (or boolean 0/1)"
+    )
+
+
+def active_bf16_topk_mode() -> str:
+    """Active Wave 7.2 BF16 Top-K mode from env (default 'off')."""
+    return parse_bf16_topk_mode(os.getenv(_BF16_TOPK_MODE_ENV))
+
+
+def active_bf16_topk_hist_bits() -> int:
+    """Coarse radix width (14 or 13) for active BF16 Top-K mode (defaults to 14)."""
+    return 13 if active_bf16_topk_mode() == "bf16_13" else 14
+
+
+_W22_TOPK_BF16_13_HIST_BITS_HOOK: Optional[
+    Callable[[torch.device], Optional[int]]
+] = None
+
+
+def _set_w22_topk_bf16_13_hist_bits_hook(
+    hook: Optional[Callable[[torch.device], Optional[int]]],
+) -> None:
+    global _W22_TOPK_BF16_13_HIST_BITS_HOOK
+    _W22_TOPK_BF16_13_HIST_BITS_HOOK = hook
+
+
+def _retract_w22_topk_bf16_13_hook_on_fault(
+    device: Optional[torch.device] = None,
+) -> None:
+    """Revoke global hook AND all process-wide Top-K BF16-13 authorization state."""
+    global _W22_TOPK_BF16_13_HIST_BITS_HOOK
+    _W22_TOPK_BF16_13_HIST_BITS_HOOK = None
+    opt_mod = sys.modules.get("sglang.kernels.ops.attention.dsv4.topk_bf16_13_opt")
+    if opt_mod is not None:
+        retract_all = getattr(opt_mod, "_retract_all_on_runtime_failure", None)
+        if callable(retract_all):
+            try:
+                retract_all()
+                return
+            except Exception:
+                pass
+        retract_fn = getattr(opt_mod, "_retract_device_on_runtime_failure", None)
+        if callable(retract_fn):
+            try:
+                retract_fn(None)
+            except Exception:
+                pass
+
+
+_w22_topk13_mod = sys.modules.get("sglang.kernels.ops.attention.dsv4.topk_bf16_13_opt")
+_w22_topk13_installed_fn = getattr(
+    _w22_topk13_mod, "w22_p_topk_bf16_13_hooks_installed", None
+)
+_w22_topk13_hook_fn = getattr(
+    _w22_topk13_mod, "resolve_w22_p_topk_bf16_13_hist_bits", None
+)
+if (
+    callable(_w22_topk13_installed_fn)
+    and callable(_w22_topk13_hook_fn)
+    and _w22_topk13_installed_fn()
+):
+    _set_w22_topk_bf16_13_hist_bits_hook(_w22_topk13_hook_fn)
+
+
+def _load_topk_v2_bf16_module(*, det_ties: bool):
+    args = make_cpp_args(is_arch_support_pdl())
+    extra_cuda_cflags = []
+    markers = list(args)
+    if det_ties:
+        extra_cuda_cflags.append("-DSGL_TOPK_DET_TIES=1")
+        markers = ["det_ties", *markers]
+    kernel = f"TopKBF16RaggedKernel<{args}>"
+    return load_jit(
+        make_name("topk_v2_bf16_v6"),
+        *markers,
+        extra_cuda_cflags=extra_cuda_cflags,
+        cuda_files=["deepseek_v4/topk_v2_bf16.cuh"],
+        cuda_wrappers=[("topk_transform_ragged_bf16", f"{kernel}::transform_ragged_bf16")],
+    )
+
+
+@cache_once
+def _jit_topk_v2_bf16_module():
+    return _load_topk_v2_bf16_module(det_ties=False)
+
+
+@cache_once
+def _jit_topk_v2_bf16_det_ties_module():
+    return _load_topk_v2_bf16_module(det_ties=True)
+
+
+def topk_transform_ragged_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    out_offsets: torch.Tensor,
+    out_indices: torch.Tensor,
+    row_starts: Optional[torch.Tensor] = None,
+    det_ties: bool = False,
+    hist_bits: int = 14,
+) -> None:
+    """Native BF16 ragged Top-K v6 with 14-bit (64 KiB, recommended) or 13-bit
+    (32 KiB) radix histogram.
+
+    Validates CUDA device consistency and normalizes both row-stride (multiple
+    of 8 BF16 elems = 16 B) AND base-pointer (data_ptr() % 16 == 0) alignment
+    prior to launching 128-bit vectorized loads.
+    """
+    if hist_bits not in (13, 14):
+        raise ValueError(f"hist_bits must be 13 or 14, got {hist_bits!r}")
+    assert scores.is_cuda, f"BF16 Top-K requires CUDA scores, got {scores.device}"
+    assert scores.ndim == 2 and scores.dtype == torch.bfloat16 and scores.stride(1) == 1
+    dev = scores.device
+    for name, tensor in (
+        ("seq_lens", seq_lens),
+        ("out_offsets", out_offsets),
+        ("out_indices", out_indices),
+        ("row_starts", row_starts),
+    ):
+        if tensor is not None:
+            assert tensor.is_cuda and tensor.device == dev, (
+                f"BF16 Top-K requires {name} on {dev}, got {tensor.device}"
+            )
+    rows, width = scores.shape
+    needs_realign = scores.stride(0) % 8 != 0 or (
+        rows > 0 and width > 0 and int(scores.data_ptr()) % 16 != 0
+    )
+    if needs_realign:
+        padded_w = ((width + 7) // 8) * 8
+        padded = torch.empty(
+            (rows, padded_w), dtype=scores.dtype, device=scores.device
+        )
+        if rows > 0 and width > 0:
+            padded[:, :width].copy_(scores)
+            if padded_w > width:
+                padded[:, width:].fill_(float("-inf"))
+        scores = padded[:, :width]
+    module = (
+        _jit_topk_v2_bf16_det_ties_module() if det_ties else _jit_topk_v2_bf16_module()
+    )
+    module.topk_transform_ragged_bf16(
+        scores, seq_lens, row_starts, out_offsets, out_indices, hist_bits
+    )
+
+
+def _load_topk_v2_module(*, det_ties: bool):
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -60,9 +251,13 @@ def _jit_topk_v2_module():
     if is_hip_runtime():
         # transform_packed only exists under USE_ROCM, see topk_v2.cuh
         wrappers.append(("topk_transform_packed", f"{kernel}::transform_packed"))
+    markers = list(args)
+    if det_ties:
+        extra_cuda_cflags.append("-DSGL_TOPK_DET_TIES=1")
+        markers = ["det_ties", *markers]
     return load_jit(
         make_name("topk_v2"),
-        *args,
+        *markers,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
@@ -176,6 +371,7 @@ def topk_transform_ragged_v2(
     out_offsets: torch.Tensor,
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
+    det_ties: bool = False,
 ) -> None:
     """Ragged (prefill) fused top-k for a contiguous-KV score matrix.
 
@@ -192,7 +388,44 @@ def topk_transform_ragged_v2(
     row's window that the 16-byte-aligned read base pulls in are masked out.
     They are invalid for that row and the buffer must have no other consumer.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
+    ``det_ties`` (CUDA) keeps the lowest positions among exact copies of the
+    k-th score instead of an arrival-order subset.
     """
+    if scores.dtype == torch.bfloat16 and not is_xpu():
+        if scores.shape[1] >= BF16_TOPK_MIN_SEQ_LEN:
+            hist_bits_hook = _W22_TOPK_BF16_13_HIST_BITS_HOOK
+            if hist_bits_hook is None:
+                hist_bits = active_bf16_topk_hist_bits()
+            else:
+                try:
+                    hist_bits = hist_bits_hook(scores.device)
+                except Exception:
+                    _retract_w22_topk_bf16_13_hook_on_fault(scores.device)
+                    raise
+                if hist_bits is None:
+                    hist_bits = active_bf16_topk_hist_bits()
+            topk_transform_ragged_v2_bf16(
+                scores,
+                seq_lens,
+                out_offsets=out_offsets,
+                out_indices=out_indices,
+                row_starts=row_starts,
+                det_ties=det_ties,
+                hist_bits=hist_bits,
+            )
+            return
+        # Short rows (< 128K) route back to stock FP32 topk_v2 to eliminate
+        # 16K/32K/64K BF16 histogram overhead while keeping >=128K gains.
+        width = scores.shape[1]
+        aligned_w = ((width + 3) // 4) * 4
+        if aligned_w == width:
+            scores = scores.to(torch.float32).contiguous()
+        else:
+            padded = torch.empty(
+                (scores.shape[0], aligned_w), dtype=torch.float32, device=scores.device
+            )
+            padded[:, :width].copy_(scores)
+            scores = padded[:, :width]
     if is_xpu():
         torch.ops.sgl_kernel.topk_transform_ragged(
             scores,
@@ -202,7 +435,7 @@ def topk_transform_ragged_v2(
             row_starts,
         )
         return
-    module = _jit_topk_v2_module()
+    module = _jit_topk_v2_det_ties_module() if det_ties else _jit_topk_v2_module()
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
 
 
@@ -214,6 +447,7 @@ def topk_transform_paged_v2(
     page_size: int,
     metadata: torch.Tensor,
     out_raw_indices: Optional[torch.Tensor] = None,
+    det_ties: bool = False,
 ) -> None:
     """Fused top-k + optional page-table transform (DeepSeek-V4 top-k v2 kernel).
 
@@ -234,7 +468,8 @@ def topk_transform_paged_v2(
     NOTE: every entry of `seq_lens` must be NON-NEGATIVE, and `metadata` must
     come from :func:`plan_topk_v2` over the same `seq_lens` values.
     A length of 0 is the valid way to express "no tokens": the row takes the
-    trivial path and the output is guaranteed to be all -1.
+    trivial path and the output is guaranteed to be all -1. ``det_ties`` (CUDA)
+    as for :func:`topk_transform_ragged_v2`; the plan does not depend on it.
     """
     if is_xpu():
         if out_raw_indices is not None:
@@ -256,7 +491,7 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module()
+    module = _jit_topk_v2_det_ties_module() if det_ties else _jit_topk_v2_module()
     module.topk_transform_paged(
         scores,
         seq_lens,
@@ -283,8 +518,7 @@ def topk_transform_kpool_v2(
     """GLM k-pool top-k over per-pool scores, fused with pool expansion, the
     ``token_seq_lens % pool_size`` tail and the page-table or offset transform.
 
-    ``metadata`` is :func:`plan_topk_v2` over ``pool_lens``. The kernel reads it
-    before its PDL wait, so plan before launching the kernel that writes ``scores``.
+    ``metadata`` is :func:`plan_topk_v2` over ``pool_lens``.
     """
     _jit_topk_v2_module().topk_transform_kpool(
         scores,

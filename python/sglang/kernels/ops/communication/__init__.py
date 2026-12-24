@@ -52,6 +52,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="communication.segment_a2a",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.segment_a2a:segment_a2a",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.beam_all_reduce_norm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.beam_all_reduce:beam_all_reduce_norm",
@@ -99,6 +108,19 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
             capabilities=frozenset(
                 {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
             ),
+        )
+    )
+del _fn
+
+# DeepSeek-V4.1 CP prefill over symmetric memory: the reduce-scatter's slot sum
+# and the owner writes of sharded lookups into peers' buffers.
+for _fn in ("sum_slots", "embed_owner_scatter", "engram_owner_scatter"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.communication.cp_prefill_symm:{_fn}",
+            capabilities=CUDA_ONLY,
         )
     )
 del _fn

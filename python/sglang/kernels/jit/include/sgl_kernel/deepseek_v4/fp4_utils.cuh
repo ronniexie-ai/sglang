@@ -5,8 +5,28 @@
 
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 
-#ifndef USE_ROCM
+// SM100+ has hardware `cvt.rn.satfinite.e2m1x2.f32`; ROCm and pre-Blackwell
+// CUDA (e.g. SM90 H200) use bit-exact software RNE onto the e2m1 grid.
+// Check SGL_CUDA_ARCH alongside __CUDA_ARCH__ so nvcc's host and device passes
+// agree on SM90 and never include <cuda_fp4.h> or parse SM100 FP4 intrinsics.
+#if defined(USE_ROCM) || (defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH < 1000) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000)
+#define SGL_DSV4_SOFT_FP4 1
+#else
+#if defined(__has_include)
+#if __has_include(<cuda_fp4.h>)
 #include <cuda_fp4.h>
+#define SGL_DSV4_HAS_CUDA_FP4_H 1
+#endif
+#else
+#include <cuda_fp4.h>
+#define SGL_DSV4_HAS_CUDA_FP4_H 1
+#endif
+#ifdef SGL_DSV4_HAS_CUDA_FP4_H
+#define SGL_DSV4_SOFT_FP4 0
+#else
+#define SGL_DSV4_SOFT_FP4 1
+#endif
 #endif
 
 // FP4 (e2m1) helpers: per-32 UE8M0 for the indexer, per-16 E4M3 for compressed KV.
@@ -23,7 +43,7 @@ constexpr float kAmaxFloor = 6.0f * 1.1754943508222875e-38f;
 constexpr uint32_t kBlockSize = 32;
 /// Compressed-KV elements sharing one E4M3 scale.
 constexpr uint32_t kCompressedKVBlockSize = 16;
-#ifdef USE_ROCM
+#if SGL_DSV4_SOFT_FP4
 /// \brief `cvt.rn.satfinite.e2m1x2.f32` for one value, in software: RNE onto the
 /// e2m1 grid {0, .5, 1, 1.5, 2, 3, 4, 6}, saturated at 6, sign kept (also for -0).
 SGL_DEVICE uint32_t e2m1_code(float x) {
@@ -49,7 +69,9 @@ SGL_DEVICE float e2m1_value(uint32_t code) {
 SGL_DEVICE uint32_t e2m1x2_code(fp32x2_t x) {
   return e2m1_code(x.x) | (e2m1_code(x.y) << 4);
 }
+#endif
 
+#ifdef USE_ROCM
 /// \brief `float(__nv_fp8_e4m3(raw))` for `raw` in `[2^-9, 448]`: RNE onto the E4M3FN
 /// grid, gfx950's `v_cvt_pk_fp8_f32` in hardware, software elsewhere (gfx942's fp8 is FNUZ).
 SGL_DEVICE float e4m3_round_rn(float raw) {
@@ -77,7 +99,7 @@ SGL_DEVICE float compressed_kv_scale(float amax) {
 /// \brief Quantize compressed KV with its E4M3 scale and return dequantized values.
 SGL_DEVICE fp32x2_t fake_quant_compressed_kv_x2(fp32x2_t x, float scale) {
   const fp32x2_t scaled{__fdiv_rn(x.x, scale) + 0.0f, __fdiv_rn(x.y, scale) + 0.0f};
-#ifdef USE_ROCM
+#if SGL_DSV4_SOFT_FP4
   const fp32x2_t grid{e2m1_value(e2m1_code(scaled.x)), e2m1_value(e2m1_code(scaled.y))};
 #else
   const auto code = __nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest);
@@ -98,7 +120,7 @@ SGL_DEVICE fp32x2_t block_scale(float amax) {
 /// scaling clears negative zero to match `torch.sign(0) == 0` in `fp4_fake_quant.round_fp4`.
 SGL_DEVICE fp32x2_t fake_quant_x2(fp32x2_t x, float scale, float inv_scale) {
   const fp32x2_t scaled{__fmaf_rn(x.x, inv_scale, 0.0f), __fmaf_rn(x.y, inv_scale, 0.0f)};
-#ifdef USE_ROCM
+#if SGL_DSV4_SOFT_FP4
   const fp32x2_t grid{e2m1_value(e2m1_code(scaled.x)), e2m1_value(e2m1_code(scaled.y))};
 #else
   const auto code = __nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest);

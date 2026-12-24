@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from typing import (
+    Any,
     FrozenSet,
     List,
     Literal,
@@ -2195,7 +2196,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self,
         layer_id: int,
         swa_loc: torch.Tensor,
-        kv: torch.Tensor,
+        kv: Any,
         kv_weight: torch.Tensor,
         eps: float,
         freqs_cis: torch.Tensor,
@@ -2203,6 +2204,44 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        from sglang.kernels.ops.attention.dsv4.w14_p_zero_copy_rope import (
+            RankMajorGathered,
+            can_use_w14_p_rope_1warp,
+            w14_p_fused_k_norm_rope_v4_1warp,
+        )
+
+        if isinstance(kv, RankMajorGathered):
+            if not self.uniform_fp8 and q is None:
+                kvcache = self.get_swa_raw_buffer(layer_id)
+                if can_use_w14_p_rope_1warp(
+                    kv.gathered,
+                    kv_weight,
+                    freqs_cis,
+                    positions,
+                    swa_loc,
+                    kvcache,
+                    self.swa_page_size,
+                    self.kv_layout,
+                    batch_size=kv.total_tokens,
+                    cp_size=kv.cp_size,
+                    physical_rank_len=kv.physical_rank_len,
+                    gather_index=kv.gather_index,
+                ):
+                    w14_p_fused_k_norm_rope_v4_1warp(
+                        kv.gathered,
+                        kv_weight,
+                        eps,
+                        freqs_cis,
+                        positions,
+                        swa_loc,
+                        kvcache,
+                        cp_size=kv.cp_size,
+                        physical_rank_len=kv.physical_rank_len,
+                        gather_index=kv.gather_index,
+                    )
+                    return
+            kv = kv.materialize()
+
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(
@@ -2215,6 +2254,27 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
             )
             return
+        kvcache = self.get_swa_raw_buffer(layer_id)
+        if q is None and can_use_w14_p_rope_1warp(
+            kv,
+            kv_weight,
+            freqs_cis,
+            positions,
+            swa_loc,
+            kvcache,
+            self.swa_page_size,
+            self.kv_layout,
+        ):
+            w14_p_fused_k_norm_rope_v4_1warp(
+                kv,
+                kv_weight,
+                eps,
+                freqs_cis,
+                positions,
+                swa_loc,
+                kvcache,
+            )
+            return
         fused_k_norm_rope_flashmla(
             kv=kv,
             kv_weight=kv_weight,
@@ -2222,7 +2282,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             freqs_cis=freqs_cis,
             positions=positions,
             out_loc=swa_loc,
-            kvcache=self.get_swa_raw_buffer(layer_id),
+            kvcache=kvcache,
             page_size=self.swa_page_size,
             layout=self.kv_layout,
             q=q,

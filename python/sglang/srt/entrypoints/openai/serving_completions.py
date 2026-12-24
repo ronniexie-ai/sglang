@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
@@ -35,7 +36,7 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.code_completion_parser import (
     generate_completion_prompt_from_request,
 )
-from sglang.srt.runtime_context import get_serving
+from sglang.srt.runtime_context import get_model, get_serving
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 from sglang.utils import convert_json_schema_to_str
 
@@ -48,6 +49,8 @@ logger = logging.getLogger(__name__)
 
 class OpenAIServingCompletion(OpenAIServingBase):
     """Handler for /v1/completion requests"""
+
+    _enforce_model_validation: bool = True
 
     def __init__(
         self,
@@ -65,6 +68,56 @@ class OpenAIServingCompletion(OpenAIServingBase):
         prompt = request.prompt
         if not prompt or (isinstance(prompt, list) and all(not p for p in prompt)):
             return "Prompt cannot be empty"
+
+        pd_error = request.validate_pd_routing_fields()
+        if pd_error:
+            return pd_error
+
+        if request.n is None or isinstance(request.n, bool) or request.n <= 0:
+            return f"n must be a positive integer, got {request.n}."
+
+        if request.best_of is not None and (
+            isinstance(request.best_of, bool)
+            or request.best_of <= 0
+            or request.best_of < request.n
+        ):
+            return f"best_of must be >= n ({request.n}), got {request.best_of}."
+
+        if request.max_tokens is not None and (
+            isinstance(request.max_tokens, bool) or request.max_tokens <= 0
+        ):
+            return f"max_tokens must be greater than 0, got {request.max_tokens}."
+
+        server_context_length = get_model().context_length or getattr(
+            self.tokenizer_manager, "context_len", None
+        )
+        if (
+            request.max_tokens is not None
+            and server_context_length
+            and request.max_tokens > server_context_length
+        ) and not get_serving().allow_auto_truncate:
+            return (
+                f"max_tokens is too large: {request.max_tokens}. "
+                f"This model supports at most {server_context_length} completion tokens."
+            )
+
+        if request.temperature is not None and (
+            isinstance(request.temperature, bool)
+            or not math.isfinite(request.temperature)
+            or request.temperature < 0.0
+            or request.temperature > 2.0
+        ):
+            return (
+                f"temperature must be between 0.0 and 2.0, got {request.temperature}."
+            )
+
+        if request.top_p is not None and (
+            isinstance(request.top_p, bool)
+            or not math.isfinite(request.top_p)
+            or request.top_p <= 0.0
+            or request.top_p > 1.0
+        ):
+            return f"top_p must be in (0.0, 1.0], got {request.top_p}."
 
         return None
 
@@ -210,6 +263,12 @@ class OpenAIServingCompletion(OpenAIServingBase):
             first_chunk = await generator.__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))
+        except StopAsyncIteration:
+            return self.create_error_response(
+                "Generation stream ended before producing output.",
+                err_type="RequestCancelledError",
+                status_code=400,
+            )
 
         async def prepend_first_chunk():
             yield first_chunk
@@ -517,6 +576,12 @@ class OpenAIServingCompletion(OpenAIServingBase):
             ret = await generator.__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))
+        except StopAsyncIteration:
+            return self.create_error_response(
+                "Generation ended before producing output.",
+                err_type="RequestCancelledError",
+                status_code=400,
+            )
 
         if not isinstance(ret, list):
             ret = [ret]

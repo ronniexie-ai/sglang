@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    fast_launch_active,
+    register_fast_launch_reset_hook,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -57,6 +61,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.fp8_block32_sm90 import Block32Routes
 
 logger = logging.getLogger(__name__)
 
@@ -704,6 +709,7 @@ if get_platform().is_sm90 and is_flashinfer_available():
 def dispatch_w8a8_block_fp8_linear(
     weight_block_size: Optional[List[int]] = None,
     act_scale_ue8m0: bool = False,
+    block32_routes: Optional[Block32Routes] = None,
 ) -> Callable:
     """
     Dispatch to the appropriate FP8 block linear implementation.
@@ -711,6 +717,9 @@ def dispatch_w8a8_block_fp8_linear(
     This function selects the backend based on:
     1. The --fp8-gemm-backend server argument (preferred)
     2. Auto-detection based on hardware capabilities
+
+    ``block32_routes`` (DeepSeek-V4.1 ``fp8_gemm``) replaces the SM90 block32
+    DeepGEMM route of a ue8m0 checkpoint, see ``fp8_block32_sm90``.
     """
     backend = get_fp8_gemm_runner_backend()
     # Native block32 DeepGEMM is the default on SM90. SM100 DeepGEMM casts the
@@ -723,6 +732,12 @@ def dispatch_w8a8_block_fp8_linear(
             or (get_platform().is_sm100 and backend.is_deep_gemm() and act_scale_ue8m0)
         )
     ):
+        if block32_routes is not None and get_platform().is_sm90 and act_scale_ue8m0:
+            return partial(
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+                act_scale_ue8m0=True,
+                block32_routes=block32_routes,
+            )
         return partial(
             deepgemm_w8a8_block_fp8_linear_with_fallback,
             act_scale_ue8m0=act_scale_ue8m0,
@@ -1446,12 +1461,30 @@ def _ue8m0_deepgemm_skips_block32(
     return input_scale is not None or not getattr(weight_scale, "power_of_two", False)
 
 
+_CACHED_BLOCK32_ROUTED_LINEAR = None
+
+
+def _reset_cached_block32_routed_linear() -> None:
+    global _CACHED_BLOCK32_ROUTED_LINEAR
+    _CACHED_BLOCK32_ROUTED_LINEAR = None
+
+
+register_fast_launch_reset_hook(_reset_cached_block32_routed_linear)
+
+
 def _deepgemm_block_fp8_supported(
     weight_shape: Tuple[int, int], block_size: List[int], output_dtype: torch.dtype
 ) -> bool:
     if output_dtype != torch.bfloat16:
         return False
     n, k = weight_shape
+    if fast_launch_active():
+        if len(block_size) != 2:
+            return False
+        bn, bk = block_size[0], block_size[1]
+        if bn == 32 and bk == 32 and (get_platform().is_sm90 or get_platform().is_sm100):
+            return n % 8 == 0 and k % 32 == 0
+        return bn == 128 and bk == 128 and n % 64 == 0 and k % 128 == 0
     if list(block_size) == [32, 32] and (
         get_platform().is_sm90 or get_platform().is_sm100
     ):
@@ -1487,11 +1520,40 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     bias: Optional[torch.Tensor] = None,
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
+    block32_routes: Optional[Block32Routes] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """``out`` is taken on ``block32_routes`` only; see ``block32_routed_linear``."""
     output_dtype = torch.bfloat16 if input_scale is not None else input.dtype
     deepgemm_supported = weight.ndim == 2 and _deepgemm_block_fp8_supported(
         weight.shape, block_size, output_dtype
     )
+    if block32_routes is not None and deepgemm_supported:
+        if fast_launch_active():
+            global _CACHED_BLOCK32_ROUTED_LINEAR
+            block32_routed_linear = _CACHED_BLOCK32_ROUTED_LINEAR
+            if block32_routed_linear is None:
+                from sglang.srt.layers.quantization.fp8_block32_sm90 import (
+                    block32_routed_linear as _b32_routed,
+                )
+
+                _CACHED_BLOCK32_ROUTED_LINEAR = _b32_routed
+                block32_routed_linear = _b32_routed
+        else:
+            from sglang.srt.layers.quantization.fp8_block32_sm90 import (
+                block32_routed_linear,
+            )
+
+        return block32_routed_linear(
+            input=input,
+            weight=weight,
+            weight_scale=weight_scale,
+            input_scale=input_scale,
+            bias=bias,
+            routes=block32_routes,
+            out=out,
+        )
+    assert out is None, "out= is served on the SM90 block32 routes only"
     if input_scale is not None:
         if input_scale.dtype == torch.int32:
             # Packed activation scales cannot go through the Triton fallback.

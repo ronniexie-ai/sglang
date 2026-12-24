@@ -133,6 +133,14 @@ class CpDecodeAttnTpContext:
         else:
             setattr(obj, attr_name, cache[1])
 
+    def unsliced(self, obj, attr_name: str) -> Optional[torch.Tensor]:
+        """The replicated tensor behind ``obj.attr_name`` while decode attention TP
+        has it sliced, else None."""
+        cache = self._slice_cache.get((id(obj), attr_name))
+        if cache is None or not self.use_decode_attn_tp:
+            return None
+        return cache[0]
+
     def _restore(self, obj, attr_name: str):
         cache = self._slice_cache.get((id(obj), attr_name))
         if cache is None:
@@ -160,6 +168,10 @@ class CpDecodeAttnTpContext:
         for scale_name in ("weight_scale_inv", "weight_scale"):
             if getattr(linear_instance, scale_name, None) is not None:
                 attrs.append((linear_instance, scale_name, dim))
+        # The SM90 block32 FP8 linear runs large-M GEMMs on this BF16 expansion of
+        # the weight (Fp8LinearMethod.process_weights_after_loading_block_quant).
+        if getattr(linear_instance, "_block_fp8_bf16_weight", None) is not None:
+            attrs.append((linear_instance, "_block_fp8_bf16_weight", dim))
         return attrs
 
     # ==================== Context manager ====================

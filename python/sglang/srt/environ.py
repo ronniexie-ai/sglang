@@ -150,6 +150,33 @@ class EnvBool(EnvField):
         raise ValueError(f'"{value}" is not a valid boolean value')
 
 
+class EnvStrictBool(EnvField):
+    """Fail-fast boolean env field accepting only 0/1/true/false/yes/no/on/off."""
+
+    _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+    _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+    def parse(self, value: str) -> bool:
+        normalized = value.strip().lower()
+        if normalized in self._TRUE_VALUES:
+            return True
+        if normalized in self._FALSE_VALUES:
+            return False
+        raise ValueError(
+            f"Invalid value for {self.name}: {value!r}; expected one of "
+            "0/1/true/false/yes/no/on/off"
+        )
+
+    def get(self) -> bool:
+        value = os.getenv(self.name)
+        if self._set_to_none:
+            assert value == str(None)
+            return False
+        if value is None:
+            return bool(self._resolve_default())
+        return self.parse(value)
+
+
 class EnvInt(EnvField):
     def parse(self, value: str) -> int:
         try:
@@ -205,6 +232,33 @@ class EnvFloat(EnvField):
             raise ValueError(f'"{value}" is not a valid float value')
 
 
+class _W15EnvStrictBool(EnvField):
+    """Fail-fast boolean env field accepting ONLY 0/1/true/false/yes/no/on/off."""
+
+    _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+    _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+    def parse(self, value: str) -> bool:
+        normalized = value.strip().lower()
+        if normalized in self._TRUE_VALUES:
+            return True
+        if normalized in self._FALSE_VALUES:
+            return False
+        raise ValueError(
+            f"Invalid value for {self.name}: {value!r}; expected one of "
+            "0/1/true/false/yes/no/on/off"
+        )
+
+    def get(self) -> bool:
+        value = os.getenv(self.name)
+        if self._set_to_none:
+            assert value == str(None)
+            return False
+        if value is None:
+            return bool(self._resolve_default())
+        return self.parse(value)
+
+
 class GateGemvMode(IntEnum):
     """Small-batch Inkling gate linear implementation.
 
@@ -232,6 +286,33 @@ class ToolStrictLevel(IntEnum):
     PARAMETER = 2
 
 
+class _W16EnvStrictBool(EnvField):
+    """Fail-fast boolean env field accepting ONLY 0/1/true/false/yes/no/on/off."""
+
+    _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+    _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+    def parse(self, value: str) -> bool:
+        normalized = value.strip().lower()
+        if normalized in self._TRUE_VALUES:
+            return True
+        if normalized in self._FALSE_VALUES:
+            return False
+        raise ValueError(
+            f"Invalid value for {self.name}: {value!r}; expected one of "
+            "0/1/true/false/yes/no/on/off"
+        )
+
+    def get(self) -> bool:
+        value = os.getenv(self.name)
+        if self._set_to_none:
+            assert value == str(None)
+            return False
+        if value is None:
+            return bool(self._resolve_default())
+        return self.parse(value)
+
+
 class InvariantCheckLevel(IntEnum):
     """Signal level for value/index validity checks (see invariants.py).
 
@@ -246,6 +327,33 @@ class InvariantCheckLevel(IntEnum):
     OFF = 0
     WARN = 1
     STRICT = 2
+
+
+class _W14EnvStrictBool(EnvField):
+    """Fail-fast boolean env field accepting ONLY 0/1/true/false/yes/no/on/off."""
+
+    _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+    _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+    def parse(self, value: str) -> bool:
+        normalized = value.strip().lower()
+        if normalized in self._TRUE_VALUES:
+            return True
+        if normalized in self._FALSE_VALUES:
+            return False
+        raise ValueError(
+            f"Invalid value for {self.name}: {value!r}; expected one of "
+            "0/1/true/false/yes/no/on/off"
+        )
+
+    def get(self) -> bool:
+        value = os.getenv(self.name)
+        if self._set_to_none:
+            assert value == str(None)
+            return False
+        if value is None:
+            return bool(self._resolve_default())
+        return self.parse(value)
 
 
 class Envs:
@@ -679,6 +787,8 @@ class Envs:
     # in seconds. Set if you observe high memory accumulation over a long serving period.
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
+    SGLANG_OPT_H200_P_COMPACT_IPC_IDS = EnvBool(False)
+    SGLANG_OPT_H200_P_INGEST_MAX_TOKENS_PER_TICK = EnvInt(0)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
     SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
@@ -713,6 +823,15 @@ class Envs:
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
+    # Opt-in: skip re-polling non-pending prefill requests in
+    # resolve_waiting_queue_bootstrap() when pop_bootstrapped() already reached
+    # cross-rank consensus for them on the same scheduler tick.
+    SGLANG_OPT_SKIP_SAME_TICK_BOOTSTRAP_REPOLL = EnvBool(False)
+    # Opt-in: skip the per-tick HiCache Gloo all_reduce in check_hicache_events()
+    # when L3 storage & storage metrics are off, PP=1, sync stays within a
+    # lock-step attention group (attn_cp/attn_tp > 1 or tp=1, never cross-DP
+    # tp_group fallback), and a consensus flag confirms no pending D2H/H2D ops.
+    SGLANG_OPT_SKIP_IDLE_HICACHE_SYNC = EnvBool(False)
     # Override NVML Confidential Computing autodetection. None = autodetect.
     SGLANG_FORCE_CONFIDENTIAL_COMPUTE = EnvBool(None)
 
@@ -726,6 +845,31 @@ class Envs:
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Sub-chunk SWA checkpoint grid, in tokens. 0 keeps one checkpoint per
+    # prefill chunk (the chunk end). A positive value, floored to whole pages
+    # (and ignored if below one page-aligned sliding window), also publishes a
+    # checkpoint every N tokens inside a chunk, decoupling the SWA reuse grid
+    # from --chunked-prefill-size. Must be identical across all ranks.
+    SGLANG_SWA_SUBCHUNK_CHECKPOINT_TOKENS = EnvInt(0)
+    # Opt-in (Wave 12 P-side radix checkpoint fastpath): short-circuit redundant
+    # identical-length checkpoints (e.g., PD inflight release after prefill
+    # checkpoint), anchor suffix inserts at req.last_node to avoid full-prefix
+    # to(int64) copies and root-to-leaf token walks, skip redundant
+    # refresh_fill_ids() copies on prompt-only releases, and batch frees in
+    # process_disagg_prefill_inflight_queue with free_group_begin/end.
+    SGLANG_OPT_H200_P_RADIX_CHECKPOINT_FAST = EnvBool(False)
+    # Opt-in (Wave 14 P-side host fastpath): zero-copy empty-output
+    # refresh_fill_ids, unboxed bytes RadixKey.child_key_at, dedup
+    # compute_position_kernel across DSpark/ForwardBatch, cold-prompt
+    # skip_pool_rebind synergy with #52 v3, and single-batch HEAD
+    # swa_out_cache_loc pre-cache. Strict fail-fast bool
+    # (0/1/true/false/yes/no/on/off).
+    SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS = EnvStrictBool(False)
+    # Opt-in (Wave 17 P-48K Triton/Gluon fast launch & HummingRunnerCore reuse):
+    # dynamic-M specialization-exact CompiledKernel.run direct dispatch across
+    # 8 hot Triton/Gluon kernels, persistent HummingRunnerCore reuse, and
+    # DeepGEMM/FP8 wrapper slimming (0 B HBM, bitwise identical, default OFF).
+    SGLANG_OPT_H200_P_FAST_LAUNCH = EnvStrictBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -766,6 +910,18 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # Opt-in (W7.2): elide forward_stream wait_event on early cached-prefix send
+    # when every device-resident radix page is proven GPU-complete (no in-flight
+    # middle-chunk checkpoint or pending HiCache H2D load_back), preventing
+    # overlap FIFO head-of-line blocking behind the prior step's forward.
+    SGLANG_OPT_DISAGG_EARLY_SEND_SKIP_COMMITTED_WAIT = EnvBool(False)
+    # Opt-in (W7.2): while an optimistic prefill batch executes on GPU, poll
+    # bootstrap completion in lockstep across attn TP/CP groups and launch the
+    # cached-prefix RDMA send immediately instead of serializing it post-sync.
+    SGLANG_OPT_DISAGG_EARLY_SEND_INFLIGHT_BOOTSTRAP = EnvBool(False)
+    # Opt-in (W7.2): coalesce flat GPU-HBM KV + generic state components of a
+    # Mooncake last_chunk into one batch_transfer_sync call before send_aux.
+    SGLANG_OPT_MOONCAKE_COALESCE_LAST_CHUNK = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -776,6 +932,9 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Opt-in (W10): allow CUDA paged-SWA DeepSeek-V4.1 decode-side radix cache
+    # (ratio in {0,1,2}, request-scoped ratio-2 state, aligned SWA tail, PD quarantine).
+    SGLANG_OPT_H200_D1_DECODE_RADIX_CACHE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -1676,6 +1835,21 @@ class Envs:
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
+    # Opt-in (Wave 16 H200 P-side ingest Phase 1 — single strict fail-fast bool,
+    # 0 sub-switches, validated & frozen at startup, 0 hot-path env reads):
+    # strips dead pure-text TokenizedGenerateReqInput.input_text on PD prefill,
+    # forwards ordinary tokenized requests zero-copy through MultiTokenizerRouter
+    # with compact int32 input_ids, coalesces pop_bootstrapped +
+    # resolve_waiting_queue_bootstrap into one Gloo all_reduce, and short-circuits
+    # empty process_input_requests([]). Default False preserves B16 behavior.
+    SGLANG_OPT_H200_P_INGEST_PHASE1 = _W16EnvStrictBool(False)
+    # Opt-in (Wave 16 Phase 1B H200 P-side NUMA physical-core hard isolation,
+    # default "" = 100% OFF/bypass, strict startup fail-fast validation, 0 hot-path
+    # reads): pipe-separated core groups for TP schedulers, TokenizerWorkers, and
+    # auxiliary processes ("<main_router_cores>|<detokenizer_cores>").
+    SGLANG_OPT_H200_P_CPU_PIN_SCHED_SPEC = EnvStr("")
+    SGLANG_OPT_H200_P_CPU_PIN_TOKENIZER_SPEC = EnvStr("")
+    SGLANG_OPT_H200_P_CPU_PIN_AUX_CORES = EnvStr("")
 
     # ===================================================================
     # Encoder pipeline and disaggregation
@@ -1736,6 +1910,13 @@ class Envs:
     # a deepseek-recipe tier name or an integer budget in [1, 100]; unset ->
     # deepseek-recipe's default.
     SGLANG_DSV41_REASONING_EFFORT = EnvStr(None)
+    # Opt-in: render plain-text DeepSeek-V4 / V4.1 chat conversations once via
+    # deepseek_recipe.render_conversation() and tokenize with the serving
+    # backend tokenizer (e.g. fastokens) instead of recipe's private HF copy.
+    # Strictly gated by an explicit schema allowlist, special-token / image
+    # checks, and a multi-probe startup self-check; any non-allowlisted OpenAI
+    # schema field or self-check mismatch falls back to recipe.encode().
+    SGLANG_OPT_DEEPSEEK_RECIPE_FAST_ENCODE = EnvBool(False)
     # Quantize the SWA fp8 KV cache from bf16-rounded values (matches
     # trainer-side QAT and the DSA-CP path) instead of fp32 registers.
     SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE = EnvBool(False)
@@ -1794,6 +1975,13 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST = EnvBool(True)
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
+    # DeepSeek-V4.1 on SM90: one switch for the H20-tuned paths (layers/dsv41_sm90.py);
+    # off, or on another model or architecture, every caller keeps the upstream path.
+    # DISABLE drops subsystems by name; LOSSY opts into the paths that are not bitwise.
+    SGLANG_OPT_DSV41_SM90 = EnvBool(False)
+    SGLANG_OPT_DSV41_SM90_DISABLE = EnvTuple(())
+    SGLANG_OPT_DSV41_SM90_LOSSY = EnvTuple(())
+
     # DeepSeek-V4.1 engram host table: keep the tables in host memory (layout
     # below) and gather rows from the GPU instead of sharding them over HBM.
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
@@ -1817,6 +2005,16 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
+    # Opt-in (Wave 20 H200 SM90 Prefill-only mHC WGMMA slice_w per_cta==16
+    # boot prewarm — strict fail-fast bool, 0 sub-switches, startup TP
+    # CPU-group raw-env consensus + enabled outcome barrier, strictly
+    # role=="prefill" & verified NVIDIA H200 132-SM SM90 K=20480 only;
+    # 0 runtime overhead, 0 B persistent HBM, 0 JSON edits): prewarms
+    # _hc_mix_partial_wgmma_slice_w_kernel for M=4928 (div16) and M=5000
+    # (non-div16) covering all 320 integer rows M in [4737..5056] where
+    # units_per_cta==16 to eliminate ~1.0s online Gluon JIT stalls.
+    # Default False.
+    SGLANG_OPT_H200_P_MHC_PERCTA16_PREWARM = EnvStrictBool(False)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
@@ -1826,6 +2024,14 @@ class Envs:
     SGLANG_OPT_DSV4_NONPAGED_INDEXER_MIN_QUERY_TOKENS = EnvInt(8192)
     SGLANG_OPT_USE_JIT_INDEXER_METADATA = EnvBool(True)
     SGLANG_OPT_USE_ONLINE_COMPRESS = EnvBool(False)
+    # Opt-in (Wave 22 H200 SM90 Prefill-only lossless BF16 Top-K 13-bit radix
+    # upgrade — strict fail-fast bool, 0 sub-switches, strictly role=="prefill"
+    # & verified raw "NVIDIA H200" 132-SM SM90 only; when OFF: skips local
+    # discovery probes, 0 hook installed [single None check on >=128K BF16 Top-K],
+    # 0 JIT, 0 HBM, 0 D1 decode impact): upgrades active Wave 7.2 BF16 ragged
+    # Top-K (>=128K) from 14-bit (64 KiB SMEM) to lossless 13-bit (32 KiB SMEM,
+    # exact_topk_parity=True). Default False.
+    SGLANG_OPT_H200_P_TOPK_BF16_13 = EnvStrictBool(False)
     SGLANG_EXPERIMENTAL_ONLINE_C128_MTP = EnvBool(False)
     SGLANG_DSV4_COMPRESS_STATE_DTYPE = EnvStr("float32")
     # DeepSeek-V4.1 ratio-1/2 index layers: the DeepGEMM fp4 logits kernels store bf16 instead
@@ -1833,7 +2039,60 @@ class Envs:
     # Unset: bf16 on SM100 (with bf16 head weights), fp32 elsewhere.
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
+    # Opt-in (Wave 20 H200 SM90 Prefill-only HEAD 3L Indexer HeadPack N=64
+    # upgrade — strict fail-fast bool, 0 sub-switches, stacks cleanly on
+    # SGLANG_OPT_H200_P_INDEXER_K128, strictly role=="prefill" & verified raw
+    # "NVIDIA H200" 132-SM SM90 only; 0 runtime overhead & 0 Gluon import when
+    # OFF): PACK_H=2 (m64n64k32) single-buffered WGMMA + coalesced BF16 store
+    # (direct FP32 store), unconditional -inf invisible-tile fill. Bitwise
+    # identical to W19 k128_rs_fp32 (non-bitwise vs stock keys_major; requires
+    # target-hardware resource/accuracy/top-k recall validation). Default False.
+    SGLANG_OPT_H200_P_INDEXER_HEADPACK_N64 = EnvStrictBool(False)
+    # Opt-in (Wave 22 H200 SM90 Prefill-only HEAD 3L Indexer HeadPack N=128
+    # TMA upgrade — strict fail-fast bool, 0 sub-switches, stacks cleanly on
+    # SGLANG_OPT_H200_P_INDEXER_K128 + SGLANG_OPT_H200_P_INDEXER_HEADPACK_N64,
+    # strictly role=="prefill" & verified raw "NVIDIA H200" 132-SM SM90 only;
+    # when OFF: skips local discovery probes, 0 hook installed [single None check
+    # in HeadPack N=64 dispatch], 0 N=128 Gluon import, 0 prewarm, 0 extra HBM,
+    # 0 D1 decode impact): PACK_H=4 (m64n128k32) double-buffered WGMMA + async
+    # TMA store on silicon-validated long-context BF16 (>=128K) & small-B FP32
+    # (>=64K, rows<=2048) shapes, seamlessly keeping short/medium shapes on
+    # HeadPack N=64. Bitwise identical to W19 k128_rs_fp32 and W20 HeadPack N=64.
+    # Default False.
+    SGLANG_OPT_H200_P_INDEXER_HEADPACK_N128 = EnvStrictBool(False)
+    # H200 D1 decode grouped FP4 indexer: prmt.b32 FP4->FP8 LUT + Hopper FP8
+    # WGMMA on grouped layers only (candidate layers stay on stock BF16 WGMMA).
+    # Whitelist: "off" (default), "k128" (dbuf1 32 KiB SMEM, maxnreg=128,
+    # approximate K=128 chained FP8), "k32_exact" (dbuf2 40 KiB SMEM,
+    # maxnreg=168, 4x K=32 exact FP32 accumulation).
+    SGLANG_OPT_H200_D1_INDEXER_FP8_LUT = EnvStr("off")
+    # Wave 12 H200 D1 decode candidate FP4 indexer (pure FP32 output, 0 spills,
+    # 12 KiB SMEM, fused NaN-safe Q quant, zero 6-row union, zero TopK change).
+    # Whitelist: "off" (default), "k128" (maxnreg=144, chained K=128 FP8 WGMMA),
+    # "k32_exact" (maxnreg=128, 4x K=32 exact FP32 accumulation).
+    SGLANG_OPT_H200_D1_INDEXER_CAND_LUT = EnvStr("off")
+    # Wave 12 H200 D1 decode grouped FP8-LUT 0-spill upgrade (pure FP32 output,
+    # requires SGLANG_OPT_H200_D1_INDEXER_FP8_LUT=k128; raises maxnreg 128->168
+    # with hardened stride_slots & L write bounds, 0 spills on c1 & c2).
+    SGLANG_OPT_H200_D1_INDEXER_GROUPED_0SPILL = EnvBool(False)
+    # Opt-in (Wave 19 H200 SM90 Prefill-only HEAD 3L Indexer floor breaker —
+    # strict fail-fast bool, 0 sub-switches, fail-closed TP-group startup
+    # consensus, strictly role=="prefill" & HEAD 3L Sm90FullTopKIndexer only;
+    # D1 decode / candidate publish & consume forbidden): enables 0-spill
+    # deterministic k128_rs_fp32 Gluon scorer + slab-capped 2*lc BF16 chunk
+    # budget (always full invisible -inf fill). Default False.
+    SGLANG_OPT_H200_P_INDEXER_K128 = EnvStrictBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+    # Opt-in (Wave 22 #70 H200 SM90 Prefill-only BlockMax-Pruned Top-K + Fused
+    # Finalize — strict fail-fast bool, 0 sub-switches, stacks cleanly on
+    # SGLANG_OPT_H200_P_INDEXER_K128 + HeadPack N=128/N=64 + BF16 Top-K,
+    # strictly role=="prefill" & verified raw "NVIDIA H200" 132-SM SM90 &
+    # compress_ratio==1 BF16 >=128K only; 0 runtime overhead, 0 Gluon import,
+    # 0 C++20 compile when OFF): emits zero-extra-SMEM block_max[B, ceil(L/64)]
+    # alongside scores and fuses lossless Pigeonhole-pruned Top-2048 +
+    # finalize_prefill_topk into one 0-spill SM90 kernel (with 64x-reduced
+    # select_candidate_block_ids when block_max is present). Default False.
+    SGLANG_OPT_H200_P_BLOCKMAX_TOPK = EnvStrictBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
@@ -1864,6 +2123,13 @@ class Envs:
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
     # DeepSeek-V4.1 mHC boundary (HIP): the 32-row Triton tile from _HC_BOUNDARY_WIDE_MIN_M rows (bitwise the same).
     SGLANG_HIP_MHC_BOUNDARY_WIDE_TILE = EnvBool(True)
+    # Opt-in (Wave 19 H200 SM90 D1-only Decode FP4 Indexer V2 — strict fail-fast
+    # bool, 0 sub-switches, two-phase startup TP CPU-group consensus + outcome
+    # barrier, strictly role=="decode" & verified raw "NVIDIA H200" 132-SM SM90
+    # only, 0 B extra persistent HBM, 0 JSON edits): activates G1a Grouped
+    # (4L) + C3@L8 Candidate (4L) pure-FP32-epilogue Gluon kernels ahead of
+    # frozen #51 FP8-LUT; instant deactivation on PD role_switch. Default False.
+    SGLANG_OPT_H200_D1_INDEXER_V2 = EnvStrictBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
@@ -1875,6 +2141,19 @@ class Envs:
     # _wo_a_partial, _wo_a_reduce_quant) into one cluster-launched megakernel.
     # Emits MXFP8 when wo_b supports it, otherwise BF16.
     SGLANG_DSV41_FUSED_WO_A = EnvBool(True)
+    # Opt-in (W7.3 H200 132-SM wo_a G=8 split=1 cliff-fix profile): selects a
+    # verified H200 swap-AB profile ("off", "bw64_occ4", "bw64_wide",
+    # "bw64_wide_tf", "bw128_wide", "h200_silicon_opt", "h200_silicon_opt_48")
+    # when running on a verified 132-SM NVIDIA H200 with WOA01 enabled.
+    # Default "" (off); strictly ignored on non-H200 devices (e.g. H20-3e).
+    SGLANG_OPT_H200_WO_A_CLIFF_PROFILE = EnvStr("")
+    # Opt-in (W8 H200 132-SM SM90 wo_a_rope_quant coalesced MN-major scale store):
+    # selects a verified multi-row BLOCK_M sibling kernel ("off", "bm8_h1",
+    # "bm8_h2", "bm16_h1", "bm16_h2") for T >= 512 on verified 132-SM SM90
+    # NVIDIA H200 (non-NVL). Invalid values fail fast with ValueError regardless
+    # of shape/device; valid profiles are strictly ignored on non-H200/non-SM90
+    # devices or below shape thresholds. Default "" (off).
+    SGLANG_OPT_H200_WO_A_ROPE_QUANT_MODE = EnvStr("")
     # Route the decode wo_a bf16 batched matmul off rocBLAS/Tensile onto aiter's
     # tuned batched_gemm_bf16 (gfx95). Off by default; see deepseek_v4.py
     # _apply_wo_a_bf16_matmul.
@@ -1896,6 +2175,36 @@ class Envs:
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(False)
+    # Opt-in (W9 PR #47676): route padded decode / DSpark draft & static target-verify
+    # replays (0 < raw_bs < bs, non-IDLE, TBO/pdmux/LoRA off, static verify mode)
+    # through MetadataGlueGraph using the full padded static registry slots
+    # (out_cache_loc zeroed, req_pool_indices zeroed, seq_lens/seq_lens_cpu sentinel-
+    # filled by buffer_registry.fill_from). Default False preserves exact E026 behavior.
+    SGLANG_OPT_H200_PADDED_METADATA_GLUE = EnvBool(False)
+    # Opt-in (Wave 11 H200 CP prefill): comma-separated strictly ascending
+    # positive CP-local row buckets for bucketed padded TAIL CUDA graphs
+    # (e.g. "1,2,4,8,16,32,48,64,80,96,128,160,192,204"; max <= H200 TAIL cap 204).
+    # Default "" (OFF) unconditionally preserves exact-row 47-patch TAIL graphs.
+    SGLANG_OPT_H200_PADDED_TAIL_BUCKETS = EnvStr("")
+    # Startup dual-variant (HcCombined + HcNormed) pre-capture toggle for
+    # SGLANG_OPT_H200_PADDED_TAIL_BUCKETS (default True; inert when buckets == "").
+    SGLANG_OPT_H200_PADDED_TAIL_PRECAPTURE = EnvBool(True)
+    # Controlled cross-rank online capture fallback for an unvalidated
+    # (bucket, variant) padded TAIL graph_key when no larger validated bucket
+    # matches (default True, bounded by padded_tail_max_graphs & HBM floor;
+    # inert when buckets == ""). Set 0 for strict zero-online-capture mode.
+    SGLANG_OPT_H200_PADDED_TAIL_ONLINE_CAPTURE = EnvBool(True)
+    # Diagnostic override for H200 padded TAIL CUDA graphs (default False):
+    # when False, post-startup replay of startup-frozen immutable VALIDATED
+    # keys takes the O(1) zero-Gloo fast path (0 all_reduce, 0 hashing); when
+    # True, forces per-step 18-field cross-rank Gloo consensus on every step.
+    SGLANG_OPT_H200_PADDED_TAIL_ALWAYS_CONSENSUS = EnvBool(False)
+    # Opt-in (Wave 18 H200 CP8 prefill): strictly validated fail-fast switch to
+    # lift NVIDIA H200 CP-local TAIL row cap from 204 to 256 (agreed across all
+    # eligible TP ranks at startup before serving) and run the startup
+    # serving_shapes 4099-token prompt twice on worker-confirmed H200 CP8
+    # runners to pre-capture head rows 520. Default False preserves exact E031.
+    SGLANG_OPT_H200_P_TAIL_MAX_ROWS_256 = EnvStrictBool(False)
     # DSpark static verify: record the post-verify engram history commit in the
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(False)
@@ -1903,6 +2212,54 @@ class Envs:
     # sampling accept and commits as a CUDA graph right after the verify graph.
     SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH = EnvBool(False)
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
+    # Opt-in (W7.3 D1 DP8 decode): inside DeepseekV2MoE.forward_normal_dual_stream
+    # under CUDA-graph capture with Humming MoE, (a) on INDEXED Humming only, run
+    # Humming's row-local FP8 input quant on routed_quant_stream and join once
+    # right after moe_align/sort before w13 (both fused and non-fused entrypoints),
+    # and (b) delay alt_stream shared_experts fork until after router+topk so
+    # router/topk run uncontended and shared_experts overlaps align+sort+humming
+    # w13/w2. Default OFF.
+    SGLANG_OPT_H200_D1_SHARED_OVERLAP_HUMMING = EnvBool(False)
+    # Opt-in (W7.3 D1 DP8 decode, pinned to DP=8, top_k=6): inside MoeRowTransport
+    # DP8 MAX_LEN NVLink gather on H200, overlap local-row router (mlp.gate + topk)
+    # on alt_stream with the BF16 all_gather_pull, then all-gather compact packed
+    # (topk_ids, topk_weights) (exact 48 B/row, zero padding) so DeepseekV2MoE
+    # skips the 8x redundant post-gather router. Default OFF; gate on H200 parity.
+    SGLANG_OPT_H200_D1_DP8_LOCAL_ROUTER = EnvBool(False)
+    # Minimum DP-local row count for SGLANG_OPT_H200_D1_DP8_LOCAL_ROUTER (0 =
+    # use gate.tiny_router_gemm_max_tokens + 1 floor). Default 0.
+    SGLANG_OPT_H200_D1_DP8_LOCAL_ROUTER_MIN_ROWS = EnvInt(0)
+    # Opt-in (Wave 9 D1 DP8 decode on H200): keep full TP1 shared_experts weights
+    # while materializing a lightweight per-rank 1/TP contiguous block32 FP8 shadow
+    # shard (+182.11 MiB/GPU payload across 40+3 layers) after TP-group startup
+    # consensus so low-r MAX_LEN batches (M_loc < SGLANG_OPT_H200_D1_DP8_FP8_AG_MIN_ROWS)
+    # run E025-identical TP8 shared experts + W73 Switch 1 & 2, while high-r batches
+    # run W8 FP8_AG. Default False unconditionally preserves E026 behavior.
+    SGLANG_OPT_H200_D1_HYBRID_TP8_SHARED = EnvBool(False)
+    # Decoupled minimum DP-local row threshold for W8 SGLANG_OPT_H200_D1_DP8_FP8_AG
+    # when SGLANG_OPT_H200_D1_HYBRID_TP8_SHARED=1 (default 64), allowing W73 Switch 2
+    # SGLANG_OPT_H200_D1_DP8_LOCAL_ROUTER_MIN_ROWS to remain 0 (>16 rows).
+    # Values < 0 or non-integers fail fast with ValueError; when HYBRID=0, valid
+    # values are ignored so E026 unconditionally uses LOCAL_ROUTER_MIN_ROWS.
+    SGLANG_OPT_H200_D1_DP8_FP8_AG_MIN_ROWS = EnvInt(64)
+    # Opt-in (Wave 10 D1 DP8 decode on H200): fuse Humming w2 mul_sum + NVLink
+    # symmetric-memory scatter (store_mode="cs", group_rows=16) + sum_slots +
+    # TP1 local shared_experts add + dynamic valid_n pad0 zeroing into 2 kernels
+    # for high-r MAX_LEN batches (did_fp8_ag=True and 0 < M_loc <= 384; fixed
+    # 30.00 MiB/GPU symmetric buffer pre-allocated after TP-group startup
+    # consensus). Default False unconditionally preserves E027 behavior.
+    SGLANG_OPT_H200_D1_MOE_SCATTER_RS = EnvBool(False)
+    # Opt-in (Wave 15 H200 SM90 MoE scatter CUDA v4_b — 128T 2-stage MLP=12,
+    # 0 sub-switches, strict fail-fast bool, 8-rank startup raw-env consensus):
+    # replaces W72 v3's MLP=1 serial read stall with kTopK=6/3 unrolled 2-stage
+    # software-pipelined non-volatile uint4 loads (D1 cs/g16 +0.53..+0.67 ms/step;
+    # Prefill default/g128 +0.60..+0.80 ms/48K, 100.000% bitwise exact). Default False.
+    SGLANG_OPT_H200_MOE_SCATTER_CUDA_V4 = _W15EnvStrictBool(False)
+    # Opt-in (Wave 18 H200 SM90 Prefill-only V4C stateless 3-kernel MoE token
+    # alignment — strict fail-fast bool, 0 sub-switches, fail-closed TP-group
+    # startup consensus, strictly role=="prefill" & M>=4096; D1 decode forbidden):
+    # replaces MOE02_v3 / 1x AOT on P-4K..48K with 0-spill 132-SM V4C align. Default False.
+    SGLANG_H200_W18_P_MOE_ALIGN_V4C = EnvStrictBool(False)
 
     # ===================================================================
     # Inkling
@@ -2176,6 +2533,74 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # ===================================================================
+    # Wave 17 H200 P-side run_batch Python launch slimming (default OFF)
+    # ===================================================================
+    # Master switch (strict fail-fast bool, validated once at worker init,
+    # positively scoped to H200 DeepSeek-V4.1 Prefill only; 0-HBM, 100%
+    # bitwise, capture-safe, zero D1/decode impact):
+    SGLANG_OPT_H200_P_RUN_BATCH_LAUNCH_SLIM = EnvStrictBool(False)
+
+    # ===================================================================
+    # Wave 12 H200 D1 decode kernel pack (opt-in, default OFF)
+    # ===================================================================
+    # 1-pass fused RMSNorm + block-32 ue8m0 MN-major FP8 quant on H200 D1 decode.
+    SGLANG_OPT_H200_D1_FUSED_RMSNORM_BLOCK32_QUANT = EnvBool(False)
+    # 1-WG stages=3 grouped wo_a (bw64_bt128_s3_r128_tf) for H200 D1 48 <= M <= 240.
+    SGLANG_OPT_H200_D1_WOA_S3_SMALL_M = EnvBool(False)
+    # Enable coalesced wo_a_rope_quant_block32_rows (bm8_h1) for H200 D1 T >= 64.
+    SGLANG_OPT_H200_D1_WOA_ROPE_QUANT_COALESCED_ALL_M = EnvBool(False)
+
+    # ===================================================================
+    # Wave 13 H200 D1 CUDA 1-pass boundary fusion (opt-in, default OFF)
+    # ===================================================================
+    # Master switch: 1-pass CUDA uint4 FFN 3->1 and Attn 2->1 mHC boundary fusion
+    # on H200 D1 decode (100% bitwise r_out / block32 scale / fp8 / DeepGEMM).
+    SGLANG_OPT_H200_D1_CUDA_BOUNDARY_FUSION = EnvBool(False)
+    # Sub-switches (evaluated ONLY when master SGLANG_OPT_H200_D1_CUDA_BOUNDARY_FUSION=1):
+    SGLANG_OPT_H200_D1_CUDA_BOUNDARY_FFN = EnvBool(True)
+    SGLANG_OPT_H200_D1_CUDA_BOUNDARY_ATTN = EnvBool(True)
+
+    # ===================================================================
+    # Wave 14 H200 P-side zero-copy CP interleave + 1-warp RoPE (default OFF)
+    # ===================================================================
+    # Master switch (strict fail-fast bool, 0 sub-switches, 8-rank startup consensus):
+    # eliminates 20x SWA KV interleave + 3x C2 FP32 interleave + 20x TP1 FP8 gather
+    # own-copy and accelerates 23x KVLayout::V4 fused_k_norm_rope_flashmla (1-warp).
+    SGLANG_OPT_H200_P_ZERO_COPY_INTERLEAVE_AND_ROPE_1WARP = _W14EnvStrictBool(False)
+
+    # ===================================================================
+    # Wave 17 H200 P-side pre-launch index snapshot (default OFF)
+    # ===================================================================
+    # Master switch (strict fail-fast bool, single canonical TP=8 startup SUM
+    # consensus, 0 hot-path env/Gloo; 0-diff on stock memory_pool.py,
+    # allocator/swa.py, unified_cache/components/swa.py, and common/conn.py;
+    # OFF installs no new snapshot trackers or pinned pools; transport future
+    # tracking remains active): snapshots KV & SWA transfer page indices on
+    # schedule_stream strictly BEFORE Batch N enters forward_stream, enforces a
+    # unified hard pinned byte cap (8 MiB << 16 MiB), fast-skips GPU D2H on
+    # dummy CP ranks (tp1..tp7), and validates per-row req_to_token provenance +
+    # 3-epoch SWA owner tracking fail-closed.
+    SGLANG_OPT_H200_P_PRELAUNCH_INDEX_SNAPSHOT = EnvStrictBool(False)
+
+    # Wave 25 P-side FakeKVSender (FAKE_BOOTSTRAP_HOST="2.2.2.2") fastpath:
+    # skips throwaway synchronous GPU->CPU D2H index extraction & set_buf in
+    # _send_kv_chunk and early-send CUDA events for FakeKVSender on Prefill
+    # (PP=1), while retaining 100% stock bootstrap/inflight queues and Gloo
+    # collectives. Strictly opt-in (default OFF) with unified TP SUM consensus.
+    SGLANG_W25_FAKE_BOOTSTRAP_FASTPATH = EnvStrictBool(False)
+
+    # Wave 26 intra-node POSIX /dev/shm lock-free all_reduce_flags fastpath:
+    # replaces 8-rank Gloo TCP all_reduce (~5 ms/call) in disaggregation
+    # poll_and_all_reduce* with double-buffered /dev/shm slots (~5 us/call)
+    # on x86_64 single-node IPC-namespace-verified groups (2 <= W <= 16).
+    # Strictly opt-in (default OFF) with unified pre-consensus and zero-leak
+    # immediate unlink after attach.
+    SGLANG_W26_SHM_ALLREDUCE_FLAGS = EnvStrictBool(False)
+    # Peer wait timeout (seconds, finite > 0.0) when W26 SHM all_reduce_flags
+    # is active; validated uniformly across all ranks during startup consensus.
+    SGLANG_W26_SHM_ALLREDUCE_TIMEOUT_S = EnvFloat(30.0)
+
 
 envs = Envs()
 EnvField._allow_set_name = False
@@ -2335,6 +2760,7 @@ def redirect_third_party_caches():
 
 
 _handle_deprecated_envs()
+envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get()
 
 # Trigger auto-injection of CUDA coredump env vars when SGLANG_CUDA_COREDUMP=1.
 # Best-effort; for strict guarantees, set CUDA_* env vars in the shell before

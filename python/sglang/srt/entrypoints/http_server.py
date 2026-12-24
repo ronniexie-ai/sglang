@@ -20,8 +20,10 @@ This file implements HTTP APIs for the inference engine via fastapi.
 import asyncio
 import dataclasses
 import errno
+import inspect
 import logging
 import os
+import signal
 import socket
 import ssl
 import tempfile
@@ -66,8 +68,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
+from uvicorn.supervisors import multiprocess as uvicorn_multiprocess
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
@@ -123,9 +127,15 @@ from sglang.srt.entrypoints.openai.serving_transcription import (
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
-from sglang.srt.entrypoints.warmup import execute_warmups
+from sglang.srt.entrypoints.warmup import (
+    execute_warmups,
+    execute_warmups_once,
+    startup_warmup_names,
+    warmup_launch_key,
+)
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, initialize_dsv41_sm90
 from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
@@ -205,6 +215,15 @@ from sglang.srt.utils.json_response import (
     orjson_response,
 )
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.w16_numa_pin import (
+    apply_affinity_to_current_process,
+    apply_w16_main_cpu_pin,
+    cleanup_w16_tokenizer_slot_dir,
+    get_current_affinity,
+    parse_w16_aux_main_cpus,
+    prepare_w16_tokenizer_slot_dir,
+    temporary_thread_affinity,
+)
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.utils import get_exception_traceback
 from sglang.version import __version__
@@ -252,6 +271,10 @@ async def init_multi_tokenizer() -> ServerArgs:
     port_args: PortArgs
 
     publish(server_args, role="tokenizer")
+    if envs.SGLANG_OPT_DSV41_SM90.get():
+        # The launcher resolved it for its own process only; the tokenizer
+        # manager built below reads it.
+        initialize_dsv41_sm90(model_config=model_config_of(server_args))
 
     # API key authentication is not supported in multi-tokenizer mode
     assert get_serving().api_key is None, (
@@ -414,7 +437,26 @@ async def lifespan(fast_api_app: FastAPI):
         )
 
     # Execute custom warmups
-    if get_serving().warmups is not None:
+    if dsv41_sm90_on("startup"):
+        # The role's serving shapes compile before readiness, once per launch.
+        warmup_names = startup_warmup_names(
+            explicit=get_serving().warmups,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+        )
+        if warmup_names:
+            await execute_warmups_once(
+                get_disagg().disaggregation_mode,
+                warmup_names,
+                _global_state.tokenizer_manager,
+                explicit=get_serving().warmups is not None,
+                launch_key=(
+                    None
+                    if getattr(fast_api_app, "is_single_tokenizer_mode", False)
+                    else warmup_launch_key(get_main_process_id())
+                ),
+            )
+            logger.info("Warmup ended")
+    elif get_serving().warmups is not None:
         await execute_warmups(
             get_disagg().disaggregation_mode,
             get_serving().warmups.split(","),
@@ -2731,6 +2773,145 @@ def _reserve_reuseport_socket(config: uvicorn.Config) -> socket.socket:
         raise SystemExit(1) from error
 
 
+class _W16AuxPinnedSupervisorMixin:
+    """Defer main-process CPU pinning until after Uvicorn spawns all workers.
+
+    Prevents ``TokenizerWorker`` subprocesses (both initial spawns and runtime
+    restarts/scale-ups) from inheriting the main process's narrow auxiliary
+    core mask (e.g. ``44-45``), while locking all main-process threads
+    (Uvicorn supervisor, ``MultiTokenizerRouter``, ZMQ I/O, PD bootstrap) onto
+    ``w16_main_cpus`` once workers have spawned.
+    """
+
+    def __init__(
+        self,
+        *args,
+        w16_main_cpus: frozenset[int],
+        w16_spawn_cpus: Optional[frozenset[int]],
+        **kwargs,
+    ):
+        self._w16_main_cpus = w16_main_cpus
+        self._w16_spawn_cpus = w16_spawn_cpus
+        self._w16_main_pinned = False
+        super().__init__(*args, **kwargs)
+
+    def _w16_pin_main_all_threads(self) -> None:
+        apply_affinity_to_current_process(
+            self._w16_main_cpus,
+            role="main/MultiTokenizerRouter",
+            validate_against_current=True,
+        )
+        self._w16_main_pinned = True
+
+    def _w16_with_unpinned_spawn(self, fn: Callable[[], None]) -> None:
+        if not self._w16_main_pinned or self._w16_spawn_cpus is None:
+            fn()
+            return
+        with temporary_thread_affinity(self._w16_spawn_cpus, self._w16_main_cpus):
+            fn()
+
+    def init_processes(self) -> None:
+        super().init_processes()
+        try:
+            self._w16_pin_main_all_threads()
+        except BaseException:
+            if hasattr(self, "terminate_all"):
+                self.terminate_all()
+            if hasattr(self, "join_all"):
+                self.join_all()
+            raise
+
+    def restart_all(self) -> None:
+        self._w16_with_unpinned_spawn(super().restart_all)
+
+    def keep_subprocess_alive(self) -> None:
+        self._w16_with_unpinned_spawn(super().keep_subprocess_alive)
+
+    def handle_ttin(self) -> None:
+        self._w16_with_unpinned_spawn(super().handle_ttin)
+
+
+class _W16PinnedMultiprocess(_W16AuxPinnedSupervisorMixin, Multiprocess):
+    pass
+
+
+class _W16PinnedReusePortMultiprocess(
+    _W16AuxPinnedSupervisorMixin, _ReusePortMultiprocess
+):
+    pass
+
+
+def _build_w16_pinned_multiprocess(
+    config: uvicorn.Config,
+    *,
+    sockets: List[socket.socket],
+    w16_main_cpus: frozenset[int],
+    w16_spawn_cpus: frozenset[int],
+) -> Multiprocess:
+    params = inspect.signature(Multiprocess.__init__).parameters
+    if "target" in params:
+        server = uvicorn.Server(config=config)
+        return _W16PinnedMultiprocess(
+            config,
+            target=server.run,
+            sockets=sockets,
+            w16_main_cpus=w16_main_cpus,
+            w16_spawn_cpus=w16_spawn_cpus,
+        )
+    return _W16PinnedMultiprocess(
+        config,
+        sockets=sockets,
+        w16_main_cpus=w16_main_cpus,
+        w16_spawn_cpus=w16_spawn_cpus,
+    )
+
+
+def _run_uvicorn_workers(
+    *, app_path: str, uvicorn_options: Dict[str, Any], reuseport: bool
+) -> None:
+    # A crashed child SIGQUITs this process to tear the engine down; uvicorn's
+    # supervisor (up to 0.54) queues SIGQUIT with no handle_quit, dropping it.
+    uvicorn_multiprocess.SIGNALS.pop(signal.SIGQUIT, None)
+    aux_main_cpus = parse_w16_aux_main_cpus()
+    if aux_main_cpus is not None:
+        spawn_cpus = get_current_affinity()
+        config = uvicorn.Config(app_path, **uvicorn_options)
+        if reuseport:
+            supervisor = _W16PinnedReusePortMultiprocess(
+                config,
+                w16_main_cpus=aux_main_cpus,
+                w16_spawn_cpus=spawn_cpus,
+            )
+            logger.info(
+                f"Uvicorn running on {config.host}:{config.port} "
+                f"with {config.workers} SO_REUSEPORT workers"
+            )
+            supervisor.run()
+        else:
+            sock = config.bind_socket()
+            try:
+                supervisor = _build_w16_pinned_multiprocess(
+                    config,
+                    sockets=[sock],
+                    w16_main_cpus=aux_main_cpus,
+                    w16_spawn_cpus=spawn_cpus,
+                )
+                supervisor.run()
+            finally:
+                sock.close()
+        return
+    if reuseport:
+        config = uvicorn.Config(app_path, **uvicorn_options)
+        supervisor = _ReusePortMultiprocess(config)
+        logger.info(
+            f"Uvicorn running on {config.host}:{config.port} "
+            f"with {config.workers} SO_REUSEPORT workers"
+        )
+        supervisor.run()
+    else:
+        uvicorn.run(app_path, **uvicorn_options)
+
+
 def _granian_http1_settings():
     from granian.http import HTTP1Settings
 
@@ -2901,6 +3082,7 @@ def _setup_and_run_http_server(
             },
         )
 
+    tok_slot_dir: Optional[str] = None
     try:
         # Update logging configs
         set_uvicorn_logging_configs(server_args)
@@ -2913,6 +3095,9 @@ def _setup_and_run_http_server(
 
         # Listen for HTTP requests
         if get_serving().tokenizer_worker_num == 1:
+            # All scheduler and detokenizer subprocesses have already launched
+            # and no HTTP worker subprocesses will be spawned; safe to pin main.
+            apply_w16_main_cpu_pin()
             if get_serving().enable_http2:
                 logger.info(
                     f"Starting embedded Granian HTTP/2 server on "
@@ -3018,7 +3203,14 @@ def _setup_and_run_http_server(
                     "SSL refresh will be disabled."
                 )
 
+            tok_slot_dir = prepare_w16_tokenizer_slot_dir(port_args)
             if get_serving().enable_http2:
+                if parse_w16_aux_main_cpus() is not None:
+                    logger.warning(
+                        "[W16 NUMA PIN] Skipping main-process affinity pin in "
+                        "Granian multi-worker HTTP/2 mode so spawned workers "
+                        "keep full base affinity."
+                    )
                 logger.info(
                     f"Starting embedded Granian HTTP/2 server on "
                     f"{get_serving().host}:{get_serving().port}"
@@ -3057,20 +3249,16 @@ def _setup_and_run_http_server(
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
-                if get_serving().enable_http_worker_reuseport:
-                    config = uvicorn.Config(app_path, **uvicorn_options)
-                    supervisor = _ReusePortMultiprocess(config)
-                    logger.info(
-                        f"Uvicorn running on {config.host}:{config.port} "
-                        f"with {config.workers} SO_REUSEPORT workers"
-                    )
-                    supervisor.run()
-                else:
-                    uvicorn.run(app_path, **uvicorn_options)
+                _run_uvicorn_workers(
+                    app_path=app_path,
+                    uvicorn_options=uvicorn_options,
+                    reuseport=get_serving().enable_http_worker_reuseport,
+                )
     finally:
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:
                 multi_tokenizer_args_shm.unlink()
+            cleanup_w16_tokenizer_slot_dir(tok_slot_dir)
             if _global_state is not None:
                 _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
 
@@ -3161,6 +3349,7 @@ def launch_server(
         # main process has no Python HTTP server / tokenizer manager to run.
         # Each Rust listener runs its own startup warmup and keeps /health at
         # 503 until it succeeds, so the main process does not warm up here.
+        apply_w16_main_cpu_pin()
         if launch_callback is not None:
             launch_callback()
         scheduler_init_result.block_until_scheduler_exits()

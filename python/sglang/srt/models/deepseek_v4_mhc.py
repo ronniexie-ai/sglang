@@ -36,6 +36,11 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.launch_slim import (
+    best_effort_stock_join_current_stream as _best_effort_stock_join_current_stream,
+    get_active_launch_slim as _get_active_launch_slim,
+    get_mhc_stats_lane as _get_mhc_stats_lane,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -102,6 +107,53 @@ HcTriplet = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 MHC_POST_MULT_VALUE = 2.0
 
 
+class Sm90HcRows(msgspec.Struct, frozen=True):
+    """Row thresholds of the DeepSeek-V4.1 SM90 mHC path (`HcConfig.sm90`). Each
+    picks between kernels that write the same bits, so it moves only time; a
+    None minimum never takes the kernel."""
+
+    partial_v2_min: Optional[int]
+    partial_wgmma_min: Optional[int]
+    stats_stream_max: int
+    combine_norm_min: Optional[int]
+    post_combine_norm_min: Optional[int]
+
+
+# Measured on H20 at the V4.1 shapes (hidden 5120, hc_mult 4); kernels on Triton 3.8.
+_SM90_ROWS_H20 = Sm90HcRows(
+    partial_v2_min=2,
+    partial_wgmma_min=128,
+    stats_stream_max=384,
+    combine_norm_min=1024,
+    post_combine_norm_min=2048,
+)
+_SM90_ROWS_H200 = Sm90HcRows(
+    partial_v2_min=2,
+    partial_wgmma_min=128,
+    stats_stream_max=64,
+    combine_norm_min=512,
+    post_combine_norm_min=512,
+)
+_SM90_ROWS = {
+    "NVIDIA H20": _SM90_ROWS_H20,
+    "NVIDIA H20-3e": _SM90_ROWS_H20,
+    "NVIDIA H200": _SM90_ROWS_H200,
+}
+# Untuned SM90 parts: the production partial, upstream's 64-row stats stream and
+# no norm folds.
+_SM90_ROWS_DEFAULT = Sm90HcRows(
+    partial_v2_min=None,
+    partial_wgmma_min=None,
+    stats_stream_max=64,
+    combine_norm_min=None,
+    post_combine_norm_min=None,
+)
+
+
+def sm90_hc_rows(device_name: str) -> Sm90HcRows:
+    return _SM90_ROWS.get(device_name, _SM90_ROWS_DEFAULT)
+
+
 class HcConfig(NamedTuple):
     """Everything about a layer's mHC that is fixed for the model's lifetime."""
 
@@ -112,6 +164,9 @@ class HcConfig(NamedTuple):
     hidden: int
     pre_from_prev: bool
     cp_prefill: bool
+    # Set with dsv41_sm90_on("mhc"): exact tf32x3 stats with the TileLang sinkhorn
+    # and posts fused with the next collapse; None keeps the upstream kernels.
+    sm90: Optional[Sm90HcRows] = None
 
 
 class HcSubLayer(NamedTuple):
@@ -146,9 +201,16 @@ class HcQuantized(NamedTuple):
     pair: Tuple[torch.Tensor, torch.Tensor]
 
 
-HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
-"""The next sublayer's input, built by the previous post; a receiver skips step 2
-(and ``pre``) entirely. Always normed -- combine and norm travel together."""
+class HcCombined(NamedTuple):
+    """Summed but not normed (the SM90 fused post below the norm-fold rows); the
+    receiver applies its own norm."""
+
+    rows: torch.Tensor
+
+
+HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized, HcCombined]
+"""The next sublayer's input, built by the previous post; a receiver skips the
+collapse (and ``pre``). Normed unless it is an `HcCombined`."""
 
 
 class AttnOutput(NamedTuple):
@@ -216,16 +278,16 @@ class HcState(msgspec.Struct):
 
     def take_rows(self, rows: Callable[[torch.Tensor], torch.Tensor]) -> HcState:
         """Keep only the rows ``rows`` selects -- the late-layer tail's narrowing.
-        A normed ``input`` and the ``stats`` are per row, so they are narrowed with
-        the residual; a quantized input is dropped (its MXFP8 scales are swizzled
-        per 128-row tile) and the next combine rebuilds it."""
+        A normed or combined ``input`` and the ``stats`` are per row, so they are
+        narrowed with the residual; a quantized input is dropped (its MXFP8 scales
+        are swizzled per 128-row tile) and the next combine rebuilds it."""
         pre = None if self.pre is None else rows(self.pre)
         assert self.streams is not None
         if isinstance(self.streams, HcPending):  # HIP-only path
             return HcState(HcPending(*(rows(t) for t in self.streams)), pre)
         input = None
-        if isinstance(self.input, HcNormed):
-            input = HcNormed(rows(self.input.rows))
+        if isinstance(self.input, (HcNormed, HcCombined)):
+            input = type(self.input)(rows(self.input.rows))
         stats = None if self.stats is None else tuple(rows(t) for t in self.stats)
         return HcState(rows(self.streams), pre, input, stats)
 
@@ -256,10 +318,55 @@ def is_deferred_finalize(routed) -> bool:
     return isinstance(routed, FlashInferTrtllmDeferredFinalizeOutput)
 
 
+_SLIM_MHC_GEN: int = -1
+_SLIM_FLASHINFER_MHC_POST = None
+_SLIM_TILELANG_MHC_POST = None
+_SLIM_SM90_POST_FNS = None
+
+
+def _sync_slim_mhc_gen(gen: int) -> None:
+    global _SLIM_MHC_GEN, _SLIM_FLASHINFER_MHC_POST
+    global _SLIM_TILELANG_MHC_POST, _SLIM_SM90_POST_FNS
+    if _SLIM_MHC_GEN != gen:
+        _SLIM_MHC_GEN = gen
+        _SLIM_FLASHINFER_MHC_POST = None
+        _SLIM_TILELANG_MHC_POST = None
+        _SLIM_SM90_POST_FNS = None
+
+
+def _get_slim_sm90_post_fns(gen: int):
+    global _SLIM_SM90_POST_FNS
+    _sync_slim_mhc_gen(gen)
+    fns = _SLIM_SM90_POST_FNS
+    if fns is None:
+        from sglang.kernels.ops.layernorm.mhc_post_combine import (
+            can_use_mhc_post_combine,
+            mhc_post_combine,
+        )
+        from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+            can_use_mhc_post_combine_norm,
+            mhc_post_combine_norm,
+        )
+
+        fns = (
+            can_use_mhc_post_combine,
+            mhc_post_combine,
+            can_use_mhc_post_combine_norm,
+            mhc_post_combine_norm,
+        )
+        _SLIM_SM90_POST_FNS = fns
+    return fns
+
+
 def mega_moe_input_of(
     layer, forward_batch: Optional[ForwardBatch]
 ) -> Optional[Callable[[torch.Tensor], Any]]:
-    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
+    snap = _get_active_launch_slim()
+    if not (
+        snap.dsv4_deepgemm_mega_gate
+        if snap is not None
+        else envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+    ):
         return None
     mlp = getattr(layer, "mlp", None)
     if not hasattr(mlp, "mega_shared_l1_weights"):
@@ -307,6 +414,8 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
+    if cfg.sm90 is not None:
+        return decode_like and 0 < x.shape[0] <= cfg.sm90.stats_stream_max
     return decode_like and (
         not get_platform().is_sm90
         or x.shape[0] == 1
@@ -321,7 +430,10 @@ def mix_stats(
     if stats_stream is None:
         return _mix_stats_impl(hc, x)
     main_stream = torch.cuda.current_stream()
-    x.record_stream(stats_stream)
+    # x is the residual, alive until the post that joins this stream; the SM90 path
+    # does not record it, which would pin every layer's residual in the graph pool.
+    if hc.cfg.sm90 is None:
+        x.record_stream(stats_stream)
     with torch.cuda.stream(stats_stream):
         coefficients = _mix_stats_impl(hc, x)
     for coefficient in coefficients:
@@ -339,6 +451,8 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     cfg = hc.cfg
 
     x_flat = x.flatten(1)
+    if cfg.sm90 is not None and x.shape[0] > 1 and x.dtype == torch.bfloat16:
+        return _mix_stats_sm90(hc, x_flat)
 
     from sglang.srt.batch_invariant_ops import (
         is_batch_invariant_mode_enabled,
@@ -346,12 +460,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    _slim_snap = _get_active_launch_slim()
     if (
         x.is_cuda
         and x_flat.shape[0] >= 32
         and x_flat.is_contiguous()
         and (get_platform().is_sm100 or get_platform().is_sm90)
-        and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+        and (
+            _slim_snap.dsv4_deepgemm_hc_prenorm
+            if _slim_snap is not None
+            else envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+        )
         and not is_batch_invariant_mode_enabled()
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
@@ -435,6 +554,26 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     return pre.squeeze(1), post.squeeze(1), comb.squeeze(1)
 
 
+def _mix_stats_sm90(hc: HcSubLayer, x_flat: torch.Tensor) -> HcTriplet:
+    """The multi-row triplet bitwise the split-K stats and the TileLang sinkhorn,
+    whatever the batch size (one row keeps the fused Triton sinkhorn above)."""
+    from sglang.kernels.ops.layernorm.mhc_mix_sm90 import hc_mix_stats_split_sinkhorn
+
+    cfg = hc.cfg
+    return hc_mix_stats_split_sinkhorn(
+        x_flat,
+        hc.fn,
+        hc.scale,
+        hc.base,
+        cfg.mult,
+        cfg.sinkhorn_iters,
+        cfg.rms_eps,
+        cfg.eps,
+        v2_min_rows=cfg.sm90.partial_v2_min,
+        wgmma_min_rows=cfg.sm90.partial_wgmma_min,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Step 2 -- collapse the streams and normalize
 # ---------------------------------------------------------------------------
@@ -447,10 +586,40 @@ def fork_stats_stream(stats_stream: Optional[torch.cuda.Stream]) -> None:
         stats_stream.wait_stream(torch.cuda.current_stream())
 
 
+def _apply_norm_maybe_block32(
+    norm: RMSNorm,
+    rows: torch.Tensor,
+    quantized: Optional[list],
+    block32_quant: bool,
+) -> torch.Tensor:
+    """Apply ``norm(rows)``, optionally fusing H200 D1 block-32 ue8m0 FP8 quant.
+
+    Always materializes and returns the BF16 normalized ``y`` so ``combine()``
+    strictly preserves its BF16 postcondition for every downstream consumer.
+    """
+    if block32_quant and quantized is not None:
+        from sglang.kernels.ops.quantization.fp8_block32_fused_rmsnorm_quant import (
+            can_use_h200_d1_fused_rmsnorm_block32_quant_tensor,
+            fused_rmsnorm_block32_act_quant_ue8m0,
+        )
+
+        if can_use_h200_d1_fused_rmsnorm_block32_quant_tensor(
+            rows, norm, expected_k=5120
+        ):
+            y, pre_quant = fused_rmsnorm_block32_act_quant_ue8m0(
+                rows, norm.weight, norm.variance_epsilon, emit_bf16=True
+            )
+            quantized.append(pre_quant)
+            return y
+    return norm(rows)
+
+
 def combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list] = None,
+    *,
+    block32_quant: bool = False,
 ) -> torch.Tensor:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
@@ -461,24 +630,34 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
-    return _combine(hc, state, quantized)
+    if isinstance(shortcut, HcCombined):
+        return _apply_norm_maybe_block32(
+            hc.norm, shortcut.rows, quantized, block32_quant
+        )
+    return _combine(hc, state, quantized, block32_quant=block32_quant)
 
 
 def _combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list],
+    *,
+    block32_quant: bool = False,
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
-    quantize = quantized is not None
+    quantize = quantized is not None and not block32_quant
     x_flat = x.flatten(1)
 
     if apply_pre is None:
-        return norm(x[:, 0, :])
+        return _apply_norm_maybe_block32(norm, x[:, 0, :], quantized, block32_quant)
+    if cfg.sm90 is not None:
+        return _combine_sm90(
+            cfg, norm, x, apply_pre, quantized=quantized, block32_quant=block32_quant
+        )
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
     hopper_fused = (
@@ -514,7 +693,56 @@ def _combine(
         from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
 
         return hc_combine_norm(x_flat, apply_pre, norm.weight, norm.variance_epsilon)
-    return norm(mhc_combine(x_flat, apply_pre, cfg.mult, x.dtype))
+    return _apply_norm_maybe_block32(
+        norm,
+        mhc_combine(x_flat, apply_pre, cfg.mult, x.dtype),
+        quantized,
+        block32_quant,
+    )
+
+
+def _sm90_norm_folds(norm: RMSNorm, rows: int, min_rows: Optional[int]) -> bool:
+    """Whether a fused collapse may apply ``norm`` itself: the kernels repeat the
+    FlashInfer RMSNorm that ``RMSNorm.forward_cuda`` runs for these weights."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    return (
+        min_rows is not None
+        and rows >= min_rows
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.shape == (5120,)
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
+def _combine_sm90(
+    cfg: HcConfig,
+    norm: RMSNorm,
+    x: torch.Tensor,
+    pre: torch.Tensor,
+    *,
+    quantized: Optional[list] = None,
+    block32_quant: bool = False,
+) -> torch.Tensor:
+    """``norm(mhc_combine(x, pre))``, in one launch from ``combine_norm_min`` rows."""
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+        can_use_mhc_combine_norm,
+        mhc_combine_norm,
+    )
+
+    if _sm90_norm_folds(
+        norm, x.shape[0], cfg.sm90.combine_norm_min
+    ) and can_use_mhc_combine_norm(x, pre, norm.weight):
+        return mhc_combine_norm(x, pre, norm.weight, norm.variance_epsilon)
+    return _apply_norm_maybe_block32(
+        norm,
+        mhc_combine(x.flatten(1), pre, cfg.mult, x.dtype),
+        quantized,
+        block32_quant,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -568,12 +796,32 @@ def post(
         if y is not None:
             return y
 
-    if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
-        from flashinfer.mhc import mhc_post
+    global _SLIM_FLASHINFER_MHC_POST, _SLIM_TILELANG_MHC_POST
+    snap = _get_active_launch_slim()
+    use_flashinfer = (
+        snap.mhc_use_flashinfer
+        if snap is not None
+        else envs.SGLANG_OPT_USE_FLASHINFER_MHC.get()
+    )
+    if use_flashinfer:
+        if snap is not None:
+            _sync_slim_mhc_gen(snap.generation)
+            mhc_post = _SLIM_FLASHINFER_MHC_POST
+            if mhc_post is None:
+                from flashinfer.mhc import mhc_post
+
+                _SLIM_FLASHINFER_MHC_POST = mhc_post
+        else:
+            from flashinfer.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+    use_tilelang_post = (
+        snap.mhc_use_tilelang_post
+        if snap is not None
+        else envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+    )
+    if use_tilelang_post:
         if (
             cfg.pre_from_prev
             and get_platform().is_sm90
@@ -583,7 +831,15 @@ def post(
         ):
             return mhc_post_split_h(x, residual, post_mix, comb)
 
-        from sglang.kernels.ops.layernorm.mhc import mhc_post
+        if snap is not None:
+            _sync_slim_mhc_gen(snap.generation)
+            mhc_post = _SLIM_TILELANG_MHC_POST
+            if mhc_post is None:
+                from sglang.kernels.ops.layernorm.mhc import mhc_post
+
+                _SLIM_TILELANG_MHC_POST = mhc_post
+        else:
+            from sglang.kernels.ops.layernorm.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
 
@@ -645,6 +901,28 @@ def _compute_triplet(
     the post reads it."""
     if precomputed is not None:
         return precomputed
+    snap = _get_active_launch_slim()
+    if snap is not None and stats_stream is not None:
+        lane = _get_mhc_stats_lane(snap, stats_stream)
+        if lane is not None and lane.try_acquire(snap.generation):
+            try:
+                coefficients = mix_stats(hc, residual, stats_stream)
+                lane.wait_stream(
+                    torch.cuda.current_stream(), stats_stream, slot="join"
+                )
+            except BaseException:
+                lane.cleanup_current_stream_on_error((stats_stream,))
+                raise
+            finally:
+                lane.release()
+            return coefficients
+        try:
+            coefficients = mix_stats(hc, residual, stats_stream)
+            torch.cuda.current_stream().wait_stream(stats_stream)
+        except BaseException:
+            _best_effort_stock_join_current_stream((stats_stream,))
+            raise
+        return coefficients
     coefficients = mix_stats(hc, residual, stats_stream)
     if stats_stream is not None:
         torch.cuda.current_stream().wait_stream(stats_stream)
@@ -652,8 +930,13 @@ def _compute_triplet(
 
 
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
+    snap = _get_active_launch_slim()
     return (
-        envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+        (
+            snap.mhc_mega_prefill
+            if snap is not None
+            else envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+        )
         and get_platform().is_sm100
         and not cfg.cp_prefill
     )
@@ -665,12 +948,40 @@ def _post_fusion(
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    *,
+    w13_boundary: Optional[Any] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    if cfg.sm90 is not None and w13_boundary is not None and y.shape[0] > 0:
+        from sglang.kernels.ops.layernorm.w13_d1_boundary_fusion import (
+            can_use_w13_d1_attn_boundary_2in1,
+            w13_d1_attn_boundary_2in1,
+        )
+
+        if can_use_w13_d1_attn_boundary_2in1(
+            y, residual, post_mix, comb, pre, w13_boundary.norm
+        ):
+            updated, normalized, pre_quant = w13_d1_attn_boundary_2in1(
+                y,
+                residual,
+                post_mix,
+                comb,
+                pre,
+                w13_boundary.norm.weight,
+                w13_boundary.norm.variance_epsilon,
+                emit_block32=w13_boundary.emit_block32,
+            )
+            if pre_quant is not None:
+                return HcState(updated, pre, HcQuantized(normalized, pre_quant))
+            return HcState(updated, pre, HcNormed(normalized))
+    if cfg.sm90 is not None and next is not None and y.shape[0] > 0:
+        fused = _post_fusion_sm90(cfg, y, residual, coefficients, next.norm)
+        if fused is not None:
+            return fused
     if (
         next is not None
         and next.norm_fusable
@@ -735,6 +1046,57 @@ def _post_fusion(
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
 
 
+def _post_fusion_sm90(
+    cfg: HcConfig,
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    coefficients: HcTriplet,
+    norm: RMSNorm,
+) -> Optional[HcState]:
+    """``post`` and the next sublayer's collapse in one launch, bitwise the two
+    apart; from ``post_combine_norm_min`` rows the next norm is folded in too."""
+    snap = _get_active_launch_slim()
+    if snap is not None:
+        if snap.mhc_use_flashinfer or not snap.mhc_use_tilelang_post:
+            return None
+        (
+            can_use_mhc_post_combine,
+            mhc_post_combine,
+            can_use_mhc_post_combine_norm,
+            mhc_post_combine_norm,
+        ) = _get_slim_sm90_post_fns(snap.generation)
+        pre, post_mix, comb = coefficients
+        if not can_use_mhc_post_combine(y, residual, post_mix, comb, pre):
+            return None
+    else:
+        from sglang.kernels.ops.layernorm.mhc_post_combine import (
+            can_use_mhc_post_combine,
+            mhc_post_combine,
+        )
+        from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+            can_use_mhc_post_combine_norm,
+            mhc_post_combine_norm,
+        )
+
+        pre, post_mix, comb = coefficients
+        # The fused kernels repeat the split-h / TileLang post that `post` runs here.
+        if (
+            envs.SGLANG_OPT_USE_FLASHINFER_MHC.get()
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+            or not can_use_mhc_post_combine(y, residual, post_mix, comb, pre)
+        ):
+            return None
+    if _sm90_norm_folds(
+        norm, y.shape[0], cfg.sm90.post_combine_norm_min
+    ) and can_use_mhc_post_combine_norm(y, residual, post_mix, comb, pre, norm.weight):
+        updated, normalized = mhc_post_combine_norm(
+            y, residual, post_mix, comb, pre, norm.weight, norm.variance_epsilon
+        )
+        return HcState(updated, pre, HcNormed(normalized))
+    updated, combined = mhc_post_combine(y, residual, post_mix, comb, pre)
+    return HcState(updated, pre, HcCombined(combined))
+
+
 def run_attn_post(
     hc: HcSubLayer,
     out: Union[torch.Tensor, AttnOutput],
@@ -744,6 +1106,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    w13_boundary: Optional[Any] = None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -767,7 +1130,9 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, w13_boundary=w13_boundary
+    )
 
 
 def run_moe_post(
@@ -779,14 +1144,50 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    w13_boundary: Optional[Any] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
     input when a boundary is given); anything else is finalized here and takes
     the plain post."""
+    from sglang.kernels.ops.layernorm.w13_d1_boundary_fusion import (
+        W10DeferredSlotsOutput,
+        can_use_w13_d1_ffn_boundary_3in1,
+        w13_d1_ffn_boundary_3in1,
+    )
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
+
+    if isinstance(out, W10DeferredSlotsOutput):
+        coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+        pre, post_mix, comb = coefficients
+        if (
+            hc.cfg.sm90 is not None
+            and w13_boundary is not None
+            and can_use_w13_d1_ffn_boundary_3in1(
+                out, residual, post_mix, comb, pre, w13_boundary.norm
+            )
+        ):
+            updated, normalized, pre_quant = w13_d1_ffn_boundary_3in1(
+                out.slots,
+                out.shared,
+                out.valid_n,
+                residual,
+                post_mix,
+                comb,
+                pre,
+                w13_boundary.norm.weight,
+                w13_boundary.norm.variance_epsilon,
+                emit_block32=w13_boundary.emit_block32,
+            )
+            if pre_quant is not None:
+                return HcState(updated, pre, HcQuantized(normalized, pre_quant))
+            return HcState(updated, pre, HcNormed(normalized))
+        materialized = out.complete()
+        return _post_fusion(
+            hc, materialized, residual, coefficients, next, w13_boundary=None
+        )
 
     if (
         isinstance(out, MoEOutput)
@@ -850,4 +1251,6 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, w13_boundary=w13_boundary
+    )

@@ -150,32 +150,151 @@ class DsparkSamplingAcceptGraph:
         self._graphs: dict[Hashable, torch.cuda.CUDAGraph] = {}
         self._warmed_up: set[Hashable] = set()
         self._pool = None
+        self._capture_stream = None
         self.disabled = False
         self.num_replays = 0
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[AcceptOuts]:
+    def run(
+        self,
+        *,
+        bs: int,
+        target_logits: Optional[torch.Tensor],
+        target_hidden: Optional[torch.Tensor] = None,
+        replayed_bs: Optional[int] = None,
+        static_seq_lens_ptr: Optional[int] = None,
+        static_out_cache_loc_ptr: Optional[int] = None,
+    ) -> Optional[AcceptOuts]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
+            return None
+        epilogue = self._epilogue
+        # Never allow empty/out-of-range bs or a missing logits/hidden tensor to
+        # wildcard-match a prior capture's StaticVerifyIO and read stale buffers.
+        if bs <= 0 or bs > epilogue.max_bs:
+            return None
+        if target_logits is None or target_hidden is None:
             return None
         draft_sampler = self._resolve_draft_sampler()
         if draft_sampler is None or (
             not draft_sampler.greedy_draft and draft_sampler.step_logits is None
         ):
             return None
-        epilogue = self._epilogue
-        graph_bs = min((b for b in epilogue.static_io if b >= bs), default=None)
-        if graph_bs is None:
+        # Under DP attention, a rank with raw_bs < padded_bs replays the padded
+        # verify graph, so match a recorded StaticVerifyIO whose output buffer
+        # pointers match this replay. When replayed_bs is provided, prefer the
+        # exact replayed bucket and never allow graph_bs > replayed_bs (which
+        # would read unwritten hidden / uninitialized step_logits rows if a
+        # larger bucket aliased the same CUDA graph mempool base pointer).
+        if replayed_bs is not None and (
+            replayed_bs < bs or replayed_bs > epilogue.max_bs
+        ):
             return None
-        io = epilogue.static_io[graph_bs]
-        # The replayed verify graph must be the one whose buffers were recorded.
-        if target_logits.data_ptr() != io.logits.data_ptr():
+        logits_ptr = target_logits.data_ptr()
+        hidden_ptr = target_hidden.data_ptr()
+        stride = epilogue.stride
+        variants_map = getattr(epilogue, "static_io_variants", None)
+
+        # Static graph input proof: during replay, DecodeCudaGraphRunner.replay_prepare
+        # copies this step's seq_lens and out_cache_loc into runner.buffers via
+        # buffer_registry.fill_from(...), the exact static slices captured in
+        # StaticVerifyIO. Verifying exact buffer pointers, shapes, dtypes, and devices
+        # guarantees logits, hidden, seq_lens, and out_cache_loc belong to the same
+        # captured replay bucket.
+        def _match_bucket(bucket_bs: int):
+            if bucket_bs < bs or bucket_bs > epilogue.max_bs:
+                return None
+            if draft_sampler.params.temperatures.shape[0] < bucket_bs:
+                return None
+            if (
+                not draft_sampler.greedy_draft
+                and draft_sampler.step_logits.shape[0] < bucket_bs
+            ):
+                return None
+            candidates = []
+            if variants_map:
+                candidates.extend(variants_map.get(bucket_bs, ()))
+            latest = epilogue.static_io.get(bucket_bs)
+            if latest is not None and latest not in candidates:
+                candidates.append(latest)
+            expected_tokens = bucket_bs * stride
+            min_live_tokens = bs * stride
+            for candidate_io in candidates:
+                if (
+                    candidate_io.logits.data_ptr() != logits_ptr
+                    or candidate_io.hidden.data_ptr() != hidden_ptr
+                ):
+                    continue
+                if (
+                    candidate_io.logits.dtype != target_logits.dtype
+                    or candidate_io.logits.device != target_logits.device
+                    or candidate_io.hidden.dtype != target_hidden.dtype
+                    or candidate_io.hidden.device != target_hidden.device
+                ):
+                    continue
+                if (
+                    candidate_io.candidates.shape != (bucket_bs, stride)
+                    or candidate_io.logits.shape[0] != expected_tokens
+                    or target_logits.shape[0] < min_live_tokens
+                    or target_logits.shape[1:] != candidate_io.logits.shape[1:]
+                    or candidate_io.hidden.shape[0] != expected_tokens
+                    or target_hidden.shape[0] < min_live_tokens
+                    or target_hidden.shape[1:] != candidate_io.hidden.shape[1:]
+                    or candidate_io.seq_lens.shape[0] != bucket_bs
+                    or candidate_io.req_pool_indices.shape[0] != bucket_bs
+                    or candidate_io.out_cache_loc.shape[0] != expected_tokens
+                    or candidate_io.positions.shape[0] != expected_tokens
+                ):
+                    continue
+                if (
+                    static_seq_lens_ptr is not None
+                    and candidate_io.seq_lens.data_ptr() != static_seq_lens_ptr
+                ):
+                    continue
+                if (
+                    static_out_cache_loc_ptr is not None
+                    and candidate_io.out_cache_loc.data_ptr()
+                    != static_out_cache_loc_ptr
+                ):
+                    continue
+                return candidate_io
             return None
+
+        graph_bs: Optional[int] = None
+        io = None
+        if replayed_bs is not None:
+            exact_io = _match_bucket(replayed_bs)
+            if exact_io is not None:
+                graph_bs = replayed_bs
+                io = exact_io
+        if io is None:
+            for b in sorted(epilogue.static_io):
+                if b < bs:
+                    continue
+                if replayed_bs is not None and b > replayed_bs:
+                    break
+                candidate_io = _match_bucket(b)
+                if candidate_io is not None:
+                    graph_bs = b
+                    io = candidate_io
+                    break
+        if graph_bs is None or io is None:
+            return None
+        # Ensure padded tail rows [bs, graph_bs) always carry verify_lens==0
+        # so engram_commit_history and inject_target_hidden never touch padded slots.
+        if (
+            epilogue._static_step_state is None
+            or epilogue._static_step_state[0] != bs
+        ):
+            epilogue.begin_static_step(bs, armed=False)
         key = (
             graph_bs,
             io.logits.data_ptr(),
+            io.hidden.data_ptr(),
+            io.seq_lens.data_ptr(),
+            io.out_cache_loc.data_ptr(),
             draft_sampler.params.temperatures.data_ptr(),
             0
             if draft_sampler.step_logits is None
@@ -220,18 +339,41 @@ class DsparkSamplingAcceptGraph:
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
+        use_group_capture = self._tp_sync.enabled(
+            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
+        )
         try:
-            # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
-            with (
-                graph_capture() as ctx,
-                torch.cuda.graph(
+            if use_group_capture:
+                # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
+                with (
+                    graph_capture() as ctx,
+                    torch.cuda.graph(
+                        graph,
+                        pool=self._pool,
+                        stream=ctx.stream,
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    region()
+            else:
+                # No TP collective runs inside this region (e.g. DP8 attn_tp=1);
+                # avoid graph_capture() because CustomAllreduce.capture() calls
+                # register_graph_buffers() across all TP ranks and would deadlock
+                # heterogeneous DP ranks.
+                if self._capture_stream is None:
+                    self._capture_stream = torch.cuda.Stream(
+                        device=self._gate.device
+                    )
+                curr_stream = torch.cuda.current_stream(device=self._gate.device)
+                self._capture_stream.wait_stream(curr_stream)
+                with torch.cuda.graph(
                     graph,
                     pool=self._pool,
-                    stream=ctx.stream,
+                    stream=self._capture_stream,
                     capture_error_mode="thread_local",
-                ),
-            ):
-                region()
+                ):
+                    region()
+                curr_stream.wait_stream(self._capture_stream)
         except Exception:
             logger.warning(
                 "DSpark sampling-accept graph capture failed for %s; sampling steps "

@@ -38,7 +38,21 @@ import triton.language as tl
 if TYPE_CHECKING:
     from triton_kernels.tensor_details.ragged_tensor import RaggedTensorMetadata
 
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    fast_launch_active,
+    register_fast_launch_reset_hook,
+)
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+
+_CACHED_MOE_FUSED_GATE = None
+
+
+def _reset_cached_moe_fused_gate() -> None:
+    global _CACHED_MOE_FUSED_GATE
+    _CACHED_MOE_FUSED_GATE = None
+
+
+register_fast_launch_reset_hook(_reset_cached_moe_fused_gate)
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
@@ -1704,7 +1718,19 @@ def biased_topk_jit_kernel_impl(
 
     else:
         assert router_logits_partials is None
-        from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+        fast_on = fast_launch_active()
+        if fast_on:
+            global _CACHED_MOE_FUSED_GATE
+            moe_fused_gate = _CACHED_MOE_FUSED_GATE
+            if moe_fused_gate is None:
+                from sglang.kernels.ops.moe.moe_fused_gate import (
+                    moe_fused_gate as _mfg,
+                )
+
+                _CACHED_MOE_FUSED_GATE = _mfg
+                moe_fused_gate = _mfg
+        else:
+            from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 
         # DeepSeek-V4 stores e_score_correction_bias in bf16 (for the aiter
         # sqrtsoftplus topk path). moe_fused_gate upcasts the bias to fp32
@@ -1728,10 +1754,16 @@ def biased_topk_jit_kernel_impl(
             packed_out=packed_out,
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
         )
-        topk_weights, topk_ids = (
-            topk_weights.to(torch.float32),
-            topk_ids.to(torch.int32),
-        )
+        if not fast_on:
+            topk_weights, topk_ids = (
+                topk_weights.to(torch.float32),
+                topk_ids.to(torch.int32),
+            )
+        else:
+            if topk_weights.dtype != torch.float32:
+                topk_weights = topk_weights.to(torch.float32)
+            if topk_ids.dtype != torch.int32:
+                topk_ids = topk_ids.to(torch.int32)
         return topk_weights, topk_ids
 
 

@@ -51,6 +51,7 @@ import torch
 import uvloop
 import zmq
 
+from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.overrides import (
     attention_backends_of,
     resolved_view,
@@ -63,6 +64,7 @@ from sglang.srt.entrypoints.engine_info_bootstrap_server import (
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, initialize_dsv41_sm90
 from sglang.srt.managers.data_parallel_controller import (
     SCHEDULER_PIDS_ARG,
     run_data_parallel_controller_process,
@@ -137,6 +139,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
     is_mnnvl_fabric_device,
+    jit_manifest,
     kill_process_tree,
     launch_dummy_health_check_server,
     maybe_reindex_device_id,
@@ -154,6 +157,10 @@ from sglang.srt.utils.network import (
     is_port_available,
 )
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from sglang.srt.utils.w16_numa_pin import (
+    any_w16_cpu_pin_env_set,
+    validate_w16_cpu_pin_envs,
+)
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
 from sglang.srt.weight_cache.protocol import (
@@ -1178,6 +1185,45 @@ class Engine(EngineScoreMixin, EngineBase):
         # the validation stage writes through late resolution, which refuses a
         # record that is already published.
         try:
+            # Startup fail-fast validation for Wave 16 NUMA core pinning specs
+            # without narrowing parent affinity (preserves numa_utils for TP4..7).
+            if any_w16_cpu_pin_env_set():
+                pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node = (
+                    _calculate_rank_ranges(get_parallel().node_rank)
+                )
+                local_dp_replicas = (
+                    max(
+                        get_parallel().num_dp_ranks // max(get_parallel().nnodes, 1),
+                        1,
+                    )
+                    if (
+                        get_parallel().num_dp_ranks > 1
+                        and not get_parallel().attn_dp_enabled
+                    )
+                    else 1
+                )
+                local_gpus_per_replica = pp_size_per_node * tp_size_per_node
+                if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get():
+                    expected_sched_slots = [
+                        (dp_i * local_gpus_per_replica)
+                        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+                        + (tp_rank % tp_size_per_node)
+                        for dp_i in range(local_dp_replicas)
+                        for pp_rank in pp_rank_range
+                        for tp_rank in tp_rank_range
+                    ]
+                else:
+                    expected_sched_slots = [
+                        get_device().base_gpu_id
+                        + (dp_i * local_gpus_per_replica * get_device().gpu_id_step)
+                        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+                        + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
+                        for dp_i in range(local_dp_replicas)
+                        for pp_rank in pp_rank_range
+                        for tp_rank in tp_rank_range
+                    ]
+                validate_w16_cpu_pin_envs(expected_sched_slots=expected_sched_slots)
+
             # Allocate ports for inter-process communications
             if port_args is None:
                 port_args = PortArgs.init_new(server_args)
@@ -1210,6 +1256,18 @@ class Engine(EngineScoreMixin, EngineBase):
         except BaseException:
             restore_context(context_before_publish)
             raise
+
+        # Resolve before tokenizer/bootstrap construction, including opt-out
+        # rebuilds after a previous Engine enabled the process-local flags.
+        initialize_dsv41_sm90(
+            model_config=(
+                model_config_of(server_args)
+                if envs.SGLANG_OPT_DSV41_SM90.get()
+                else None
+            )
+        )
+        if dsv41_sm90_on("startup"):
+            jit_manifest.start_replay()
 
         # Launch scheduler processes
         # Passed only when there is one: this hook is an override point, and a
@@ -1431,6 +1489,13 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         publish(server_args, role="tokenizer")
         self = cls.__new__(cls)
+        initialize_dsv41_sm90(
+            model_config=(
+                model_config_of(server_args)
+                if envs.SGLANG_OPT_DSV41_SM90.get()
+                else None
+            )
+        )
         self._attached = True
         self.server_args = server_args
         self.port_args = port_args

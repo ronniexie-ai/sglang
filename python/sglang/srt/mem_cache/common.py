@@ -84,6 +84,7 @@ def free_swa_out_of_window_slots(
     component_type: ComponentType = ComponentType.SWA,
     free_segment: Callable[..., None] | None = None,
     eviction_interval: int = 1,
+    retain_key_end: int | None = None,
 ) -> None:
     if not req.kv.holds_kv:
         return
@@ -108,6 +109,12 @@ def free_swa_out_of_window_slots(
         # Nothing is inserted into a tree, so no tombstone-leaf concern; evict
         # up to the window boundary (the trailing floor keeps it page-aligned).
         evict_threshold = pre_len - sliding_window_size
+    elif retain_key_end is not None:
+        # The insert ends at page_floor(retain_key_end); keep exactly the whole pages
+        # that cover one window below it.
+        evict_threshold = page_align_floor(retain_key_end, page_size) - ceil_align(
+            sliding_window_size, page_size
+        )
     else:
         # Prefix-sharing cache: keep max(window, page) rounded up to whole pages, so
         # a key that ends at page_floor(pre_len) still has a full window of live SWA,
@@ -130,10 +137,51 @@ def free_swa_out_of_window_slots(
         free_slots = req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
         ]
+        use_default_swa_free = free_segment is None
         if free_segment is None:
             assert component_type == ComponentType.SWA
             free_segment = token_to_kv_pool_allocator.free_swa_segment
-        free_segment(free_slots, start_pos=evicted_seqlen)
+        swa_tracker = (
+            getattr(req_to_token_pool, "_w17_swa_tracker", None)
+            if use_default_swa_free and component_type == ComponentType.SWA
+            else None
+        )
+        use_disjoint_scope = False
+        if (
+            swa_tracker is not None
+            and (
+                token_to_kv_pool_allocator is swa_tracker.allocator
+                or token_to_kv_pool_allocator is swa_tracker.owner
+            )
+            and page_size > 0
+            and sliding_window_size > 0
+            and evicted_seqlen >= req.kv.cache_protected_len
+        ):
+            model_win = getattr(swa_tracker, "model_window_size", None)
+            origin_ids = getattr(req, "origin_input_ids", None)
+            if (
+                model_win is not None
+                and model_win > 0
+                and origin_ids is not None
+            ):
+                origin_len = len(origin_ids)
+                extend_end = getattr(req, "extend_end", None)
+                req_seq_len = (
+                    origin_len
+                    if extend_end is None
+                    else min(int(extend_end), origin_len)
+                )
+                effective_win = max(int(sliding_window_size), int(model_win))
+                live_window_start = (
+                    max(0, req_seq_len - effective_win) // page_size
+                ) * page_size
+                use_disjoint_scope = new_evicted_seqlen <= live_window_start
+        if use_disjoint_scope:
+            swa_tracker.run_in_disjoint_free_scope(
+                free_segment, free_slots, start_pos=evicted_seqlen
+            )
+        else:
+            free_segment(free_slots, start_pos=evicted_seqlen)
         req.kv.set_evicted_seqlen(component_type, new_evicted_seqlen)
 
 
@@ -234,6 +282,7 @@ def match_kv_cache(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
             cow_mamba=cow_mamba,
             req=req,
+            swa_replay_end=len(token_ids),
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -267,6 +316,78 @@ def match_kv_cache(
     return match_result
 
 
+def _swa_checkpoint_grid(req: Req, tree_cache: BasePrefixCache) -> list[int]:
+    """Ascending ``up_to`` values published by ``checkpoint_kv_cache``.
+
+    Returns ``[req.extend_end]`` unless the sub-chunk grid is enabled,
+    applicable, and this extend spans more than one grid step. Every input is
+    rank-replicated, so all TP/CP/PP ranks produce the same sequence
+    (``checkpoint`` is ``@rank_consensus`` on ``up_to``).
+    """
+    end = req.extend_end
+    grid = envs.SGLANG_SWA_SUBCHUNK_CHECKPOINT_TOKENS.get()
+    if (
+        grid <= 0
+        or end is None
+        or not tree_cache.supports_prefix_sharing()
+        or not tree_cache.supports_swa()
+    ):
+        return [end]
+    # Recurrent and auxiliary-window caches own their checkpoint boundaries.
+    if tree_cache.supports_mamba() or tree_cache.supports_auxiliary_swa():
+        return [end]
+    # Streaming sessions (req.session) and session-aware radix caches manage
+    # their own slot locks / session refs; keep single-checkpoint semantics.
+    if (
+        req.session is not None
+        or req.session_id is not None
+        or getattr(tree_cache, "enable_session_radix_cache", False)
+    ):
+        return [end]
+    # EAGLE bigram keys span N + 1 raw tokens; keep single-checkpoint semantics.
+    if getattr(getattr(tree_cache, "tree_core", None), "is_eagle", False):
+        return [end]
+    page_size = tree_cache.page_size
+    if page_size <= 0:
+        return [end]
+    step = (grid // page_size) * page_size
+    window = tree_cache.swa_retain_window or 0
+    min_step = ceil_align(window, page_size) if window > 0 else page_size
+    if step < min_step:
+        return [end]
+    start = max(
+        req.kv.cache_protected_len,
+        req.kv.get_evicted_seqlen(ComponentType.SWA),
+    )
+    # Prefill-aware SWA shields [0, swa_evict_floor) from mid-chunk eviction,
+    # so all SWA slots in the extend stay alive without sub-chunk splits.
+    if req.kv.swa_evict_floor > start:
+        return [end]
+    aligned_end = page_align_floor(end, page_size)
+    if aligned_end - start <= step:
+        return [end]
+    # Keep intermediate cuts strictly below aligned_end and at least one
+    # full window away from aligned_end (when page_size < window) so the final
+    # call owns the entire trailing window and never duplicates aligned_end.
+    cut_limit = aligned_end - min_step + page_size
+    first_cut = ((start // step) + 1) * step
+    if first_cut - start < min_step:
+        first_cut += step
+    cuts = list(range(first_cut, cut_limit, step))
+    # Include an interior SWA branch point explicitly so it publishes before
+    # later sub-chunk cuts run instead of truncating a later grid cut.
+    branching_seqlen = req.swa_branching_seqlen
+    if (
+        branching_seqlen is not None
+        and start < branching_seqlen < cut_limit
+        and branching_seqlen % page_size == 0
+    ):
+        cuts.append(branching_seqlen)
+        cuts = sorted(set(cuts))
+    cuts.append(end)
+    return cuts
+
+
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     """Publish what the running request has computed so far, unless it is
     barred from the tree."""
@@ -274,7 +395,8 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
-        tree_cache.checkpoint(req, up_to=req.extend_end)
+        for up_to in _swa_checkpoint_grid(req, tree_cache):
+            tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
@@ -422,7 +544,31 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
             f"releasing unfinished request {req.rid} into a mamba tree"
         )
         # The fill-id array lags output_ids until the next prepare_for_decode.
-        req.refresh_fill_ids()
+        # On prompt-only / 1-token-output releases where full_untruncated_fill_ids
+        # already matches origin_input_ids and covers owned_kv_len, skip the
+        # 1 MB array.extend realloc when the fast checkpoint path is enabled.
+        skip_refresh = False
+        if (
+            envs.SGLANG_OPT_H200_P_RADIX_CHECKPOINT_FAST.get()
+            and req.session is None
+            and not req.is_dllm()
+            and not req.is_retracted
+            and len(req.full_untruncated_fill_ids) == len(req.origin_input_ids)
+        ):
+            n_out = len(req.output_ids)
+            swa_window = getattr(tree_cache, "sliding_window_size", None)
+            if (n_out == 0 and owned_kv_len <= len(req.origin_input_ids)) or (
+                n_out == 1
+                and owned_kv_len == len(req.origin_input_ids)
+                and (swa_window is None or swa_window > 1)
+            ):
+                from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+                skip_refresh = not isinstance(
+                    req.finished_reason, FINISH_ABORT
+                ) and not isinstance(req.to_finish, FINISH_ABORT)
+        if not skip_refresh:
+            req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])

@@ -7,6 +7,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
 from sglang.srt.model_executor.forward_batch_info import compute_position
@@ -22,10 +23,20 @@ class PrefillPlacement(NamedTuple):
     state_slot: Optional[torch.Tensor]  # draft req slot, for a SWA ring
     final_pos: Optional[torch.Tensor]  # the request's last position, for a ring
     swa_loc: Optional[torch.Tensor]  # SWA rows, for a pool that takes them
+    extend_start_loc: Optional[torch.Tensor] = None  # per-request start offsets
 
     def select(self, token_indices: torch.Tensor) -> "PrefillPlacement":
         return PrefillPlacement(
-            *(None if t is None else t[token_indices] for t in self)
+            cache_loc=self.cache_loc[token_indices],
+            positions=self.positions[token_indices],
+            state_slot=(
+                None if self.state_slot is None else self.state_slot[token_indices]
+            ),
+            final_pos=(
+                None if self.final_pos is None else self.final_pos[token_indices]
+            ),
+            swa_loc=None if self.swa_loc is None else self.swa_loc[token_indices],
+            extend_start_loc=None,
         )
 
 
@@ -77,7 +88,7 @@ class TargetHiddenKvInjector:
         draft_seq_lens = torch.tensor(
             batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
         ).to(device, non_blocking=True)
-        positions, _ = compute_position(
+        positions, extend_start_loc = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,
             ctx_lens,
@@ -114,7 +125,18 @@ class TargetHiddenKvInjector:
                 state_slot=state_slot,
                 final_pos=final_pos,
             )
-        return PrefillPlacement(cache_loc, positions, state_slot, final_pos, swa_loc)
+        return PrefillPlacement(
+            cache_loc,
+            positions,
+            state_slot,
+            final_pos,
+            swa_loc,
+            extend_start_loc=(
+                extend_start_loc
+                if envs.SGLANG_OPT_H200_P_HOST_FAST_MATCH_AND_DEDUP_POS.get()
+                else None
+            ),
+        )
 
     def inject_prefill(
         self,

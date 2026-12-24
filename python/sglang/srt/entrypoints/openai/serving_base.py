@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
+import os
+import threading
 import uuid
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import orjson
@@ -23,10 +27,111 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_CONVERT_WORKERS = 8
+_MAX_CONVERT_WORKERS = 64
+_CONVERT_EXECUTOR_LOCK = threading.Lock()
+_CONVERT_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _resolve_convert_workers() -> int:
+    raw = os.environ.get("SGLANG_OPENAI_CONVERT_WORKERS", "").strip()
+    if not raw:
+        return _DEFAULT_CONVERT_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid SGLANG_OPENAI_CONVERT_WORKERS=%r; using default %d.",
+            raw,
+            _DEFAULT_CONVERT_WORKERS,
+        )
+        return _DEFAULT_CONVERT_WORKERS
+    if parsed < 1:
+        return 1
+    return min(parsed, _MAX_CONVERT_WORKERS)
+
+
+def _prewarm_executor(executor: ThreadPoolExecutor, workers: int) -> None:
+    if workers <= 1:
+        try:
+            executor.submit(lambda: None).result(timeout=1.0)
+        except Exception:
+            pass
+        return
+    barrier = threading.Barrier(workers)
+
+    def _touch() -> None:
+        try:
+            barrier.wait(timeout=1.0)
+        except Exception:
+            pass
+
+    futures = [executor.submit(_touch) for _ in range(workers)]
+    for fut in futures:
+        try:
+            fut.result(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _shutdown_convert_executor() -> None:
+    global _CONVERT_EXECUTOR
+    with _CONVERT_EXECUTOR_LOCK:
+        executor = _CONVERT_EXECUTOR
+        _CONVERT_EXECUTOR = None
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+def _before_fork_convert_executor() -> None:
+    _CONVERT_EXECUTOR_LOCK.acquire()
+
+
+def _after_fork_parent_convert_executor() -> None:
+    _CONVERT_EXECUTOR_LOCK.release()
+
+
+def _reset_convert_executor_after_fork() -> None:
+    global _CONVERT_EXECUTOR, _CONVERT_EXECUTOR_LOCK
+    _CONVERT_EXECUTOR = None
+    _CONVERT_EXECUTOR_LOCK = threading.Lock()
+
+
+atexit.register(_shutdown_convert_executor)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork_convert_executor,
+        after_in_parent=_after_fork_parent_convert_executor,
+        after_in_child=_reset_convert_executor_after_fork,
+    )
+
+
+def get_openai_convert_executor() -> ThreadPoolExecutor:
+    """Return a process-wide bounded, pre-sized executor for request conversion."""
+    global _CONVERT_EXECUTOR
+    executor = _CONVERT_EXECUTOR
+    if executor is not None:
+        return executor
+    with _CONVERT_EXECUTOR_LOCK:
+        if _CONVERT_EXECUTOR is None:
+            workers = _resolve_convert_workers()
+            created = ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="openai_convert",
+            )
+            _prewarm_executor(created, workers)
+            _CONVERT_EXECUTOR = created
+        return _CONVERT_EXECUTOR
+
 
 # Base class for specific endpoint handlers
 class OpenAIServingBase(ABC):
     """Abstract base class for OpenAI endpoint handlers"""
+
+    _enforce_model_validation: bool = False
 
     def __init__(self, tokenizer_manager: TokenizerManager):
         self.tokenizer_manager = tokenizer_manager
@@ -36,6 +141,9 @@ class OpenAIServingBase(ABC):
             and get_observability().tokenizer_metrics_allowed_custom_labels
             else None
         )
+        # Pre-size the bounded conversion pool before serving requests so thread
+        # count remains flat under sustained load.
+        get_openai_convert_executor()
 
     def _parse_model_parameter(self, model: str) -> Tuple[str, Optional[str]]:
         """Parse 'base-model:adapter-name' syntax to extract LoRA adapter.
@@ -77,6 +185,38 @@ class OpenAIServingBase(ABC):
         # Fall back to explicit lora_path
         return explicit_lora_path
 
+    def _validate_model_name(
+        self, request: OpenAIServingRequest
+    ) -> Optional[Tuple[str, int]]:
+        """Validate that request.model is explicitly supplied and matches the served model."""
+        fields_set = getattr(request, "model_fields_set", None)
+        if fields_set is not None and "model" not in fields_set:
+            return ("Field 'model' is required.", 400)
+        model = getattr(request, "model", None)
+        if not isinstance(model, str) or not model.strip():
+            return ("Field 'model' must be a non-empty string.", 400)
+
+        served_model_name = getattr(self.tokenizer_manager, "served_model_name", None)
+        model_path = getattr(self.tokenizer_manager, "model_path", None)
+        if not served_model_name and not model_path:
+            return None
+
+        base_model, adapter_name = self._parse_model_parameter(model)
+        allowed = {name for name in (served_model_name, model_path) if name}
+        if model in allowed or base_model in allowed:
+            return None
+
+        if getattr(self.tokenizer_manager, "enable_lora", False):
+            lora_paths = getattr(self.tokenizer_manager, "lora_ref_cache", None) or {}
+            if model in lora_paths or (adapter_name and adapter_name in lora_paths):
+                return None
+
+        expected_name = served_model_name or model_path
+        return (
+            f"Model '{model}' not found. Available model: '{expected_name}'.",
+            404,
+        )
+
     async def handle_request(
         self, request: OpenAIServingRequest, raw_request: Request
     ) -> Union[Any, StreamingResponse, ErrorResponse]:
@@ -86,6 +226,17 @@ class OpenAIServingBase(ABC):
         received_time = monotonic_time()
 
         try:
+            if self._enforce_model_validation:
+                model_error = self._validate_model_name(request)
+                if model_error is not None:
+                    err_msg, status_code = model_error
+                    err_type = (
+                        "NotFoundError" if status_code == 404 else "BadRequestError"
+                    )
+                    return self.create_error_response(
+                        err_msg, err_type=err_type, status_code=status_code
+                    )
+
             # Validate request
             error_msg = self._validate_request(request)
             if error_msg:
@@ -96,11 +247,15 @@ class OpenAIServingBase(ABC):
             if request_logger.log_requests and request_logger.log_requests_level >= 2:
                 request_logger.log_openai_received_request(request, request=raw_request)
 
-            # Convert off-loop: jinja render + full-prompt tokenization blocks
-            # the loop on long prompts, and the rust tokenizer releases the GIL.
+            # Convert off-loop using a bounded, pre-sized executor: jinja render
+            # and full-prompt tokenization block the event loop on long prompts,
+            # while the rust tokenizer releases the GIL.
             loop = asyncio.get_running_loop()
             adapted_request, processed_request = await loop.run_in_executor(
-                None, self._convert_to_internal_request, request, raw_request
+                get_openai_convert_executor(),
+                self._convert_to_internal_request,
+                request,
+                raw_request,
             )
 
             if isinstance(adapted_request, (GenerateReqInput, EmbeddingReqInput)):

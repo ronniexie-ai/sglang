@@ -135,6 +135,7 @@ class RequestStage:
     DECODE_FORWARD = RequestStageConfig(
         "decode_forward",
         level=1,
+        metrics_is_observed=True,
     )
     DECODE_LOOP = RequestStageConfig(
         "decode_loop",
@@ -161,6 +162,7 @@ class RequestStage:
     PREFILL_PREPARE = RequestStageConfig(
         "prefill_prepare",
         level=1,
+        metrics_is_observed=True,
     )
     PREFILL_BOOTSTRAP = RequestStageConfig(
         "prefill_bootstrap",
@@ -944,9 +946,20 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         if forward_mode.is_decode():
             self.last_decode_scheduled_time = ts
 
-    def set_completion_time(self, ts=None):
+    def set_completion_time(self, ts=None, *, observe_decode_forward: bool = True):
         ts = ts or time.perf_counter()
+        first_completion = self.completion_time == 0.0
         self.completion_time = ts
+
+        if (
+            observe_decode_forward
+            and first_completion
+            and self.disagg_mode == DisaggregationMode.DECODE
+            and self.forward_entry_time > 0.0
+        ):
+            self.observe_per_stage_req_latency(
+                RequestStage.DECODE_FORWARD, ts - self.forward_entry_time
+            )
 
         if self.trace_ctx.tracing_enable:
             self.trace_ctx.abort()
@@ -1027,16 +1040,19 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_quick_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
-        self.set_completion_time(ts)
+        # Quick-finished OSL=1 requests (PREBUILT or PD02 fast-finish) run no
+        # GPU decode forward; exclude them from DECODE_FORWARD metrics.
+        self.set_completion_time(ts, observe_decode_forward=False)
         self.forward_entry_time = ts
 
     def set_prefill_bootstrap_queue_entry_time(self, ts=None):
         ts = ts or time.perf_counter()
         self.prefill_bootstrap_queue_entry_time = ts
 
-        stage = RequestStage.PREFILL_PREPARE
-        self.observe_per_stage_req_latency(stage, ts - self.scheduler_recv_time)
-        self.trace_slice(stage, self.scheduler_recv_time, ts)
+        if self.scheduler_recv_time > 0.0:
+            stage = RequestStage.PREFILL_PREPARE
+            self.observe_per_stage_req_latency(stage, ts - self.scheduler_recv_time)
+            self.trace_slice(stage, self.scheduler_recv_time, ts)
 
     def set_prefill_transfer_queue_entry_time(self, ts=None):
         ts = ts or time.perf_counter()

@@ -3,11 +3,13 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import logging
+import math
 import os
 import struct
 import threading
 import time
-from collections import defaultdict
+import uuid
+from collections import defaultdict, deque
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
@@ -15,7 +17,12 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferDestination,
+    StateType,
+)
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
     ABORT_TAG,
@@ -24,6 +31,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    _get_bootstrap_session,
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_WATERMARK_WAIT_S,
@@ -39,6 +47,7 @@ from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
+    _run_cond_locked,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
     pack_int_lists,
@@ -82,6 +91,9 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
+_PREFILL_BOOT_EPOCH_HEADER = "X-SGLang-Boot-Epoch"
+_MAX_RESTARTED_EPOCHS_PER_PEER = 64
+
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
     "Number of mooncake_session_ids un-blacklisted via probe.",
@@ -95,6 +107,278 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
+
+
+class _TrackedExecutorToken:
+    """Pre-registered per-task ownership handle created BEFORE executor.submit()."""
+
+    __slots__ = ("guard", "manager", "future", "done", "started", "done_event")
+
+    def __init__(self, guard: "_ExecutorFuturesDrainGuard", manager):
+        self.guard = guard
+        self.manager = manager
+        self.future: Optional[concurrent.futures.Future] = None
+        self.done: bool = False
+        self.started: bool = False
+        self.done_event = threading.Event()
+
+
+class _ExecutorTokenFinalize:
+    """Zero-NOP worker-side finalizer guaranteeing token completion on exit."""
+
+    __slots__ = ("_tok",)
+
+    def __init__(self, tok: _TrackedExecutorToken):
+        self._tok = tok
+
+    def __enter__(self):
+        self._tok.started = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._tok.guard._mark_token_done(self._tok)
+
+
+class _SubmitTx:
+    """Zero-NOP pre-submit transaction for ``_submit_executor_task`` (P1-1).
+
+    Only drops the pre-registered token if ``executor.submit`` was never called
+    or raised a shutdown ``RuntimeError`` before queueing work. On any
+    post-submit ``BaseException`` (including ``executor.submit``'s return
+    boundary), keeps the token live so the enclosing drain guard waits for the
+    worker task to finish before releasing per-worker buffers such as
+    ``pack_buffer``.
+    """
+
+    __slots__ = ("_guard", "_executor", "tok", "armed", "future")
+
+    def __init__(
+        self,
+        guard: "_ExecutorFuturesDrainGuard",
+        executor,
+    ):
+        self._guard = guard
+        self._executor = executor
+        self.tok: Optional[_TrackedExecutorToken] = None
+        self.armed: list = []
+        self.future: Optional[concurrent.futures.Future] = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None or self.tok is None:
+            return
+        if not self.armed:
+            self._guard._mark_token_done(self.tok)
+            return
+        if (
+            self.future is None
+            and not self.tok.started
+            and issubclass(exc_type, RuntimeError)
+            and (
+                getattr(self._executor, "_shutdown", False)
+                or getattr(self._executor, "_broken", False)
+            )
+        ):
+            self._guard._mark_token_done(self.tok)
+            return
+        if self.future is not None:
+            self._guard._record_future(self.tok, self.future)
+
+
+class _CatchExc:
+    """Zero-NOP exception capture context manager for teardown cleanup."""
+
+    __slots__ = ("_exc_types", "exc")
+
+    def __init__(self, exc_types=Exception):
+        self._exc_types = exc_types
+        self.exc: Optional[BaseException] = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None and issubclass(exc_type, self._exc_types):
+            self.exc = exc_val
+            return True
+        return False
+
+
+class _CatchCancelled:
+    """Zero-NOP CancelledError capture for ``_await_transfer_futures``."""
+
+    __slots__ = ("cancelled",)
+
+    def __init__(self):
+        self.cancelled: bool = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None and issubclass(
+            exc_type, concurrent.futures.CancelledError
+        ):
+            self.cancelled = True
+            return True
+        return False
+
+
+class _ExecutorFuturesDrainGuard:
+    """Zero-NOP single-scope ownership & drain guard covering submission
+    through await so NO packed DCP or deferred-release task can escape (P1-1).
+
+    Tracks active tokens by set membership (``_inflight_tokens``) rather than
+    an integer counter so an aborted/interrupted 2nd registration can NEVER
+    erase a 1st running task's inflight membership.
+    """
+
+    __slots__ = (
+        "_manager",
+        "drain_on_exit",
+        "futures",
+        "_tokens",
+        "_cond",
+        "_inflight_tokens",
+        "_drained",
+    )
+
+    def __init__(self, manager, *, drain_on_exit: bool):
+        self._manager = manager
+        self.drain_on_exit: bool = bool(drain_on_exit)
+        self.futures: List[concurrent.futures.Future] = []
+        self._tokens: List[_TrackedExecutorToken] = []
+        self._cond = threading.Condition()
+        self._inflight_tokens: set[_TrackedExecutorToken] = set()
+        self._drained: bool = False
+
+    @property
+    def _inflight(self) -> int:
+        return len(self._inflight_tokens)
+
+    def _register_token_locked(
+        self, tok: _TrackedExecutorToken, tx: Optional[_SubmitTx]
+    ) -> None:
+        if tx is not None:
+            tx.tok = tok
+        self._tokens.append(tok)
+        self._inflight_tokens.add(tok)
+
+    def register_token(
+        self, *, tx: Optional[_SubmitTx] = None
+    ) -> _TrackedExecutorToken:
+        tok = _TrackedExecutorToken(self, self._manager)
+        _run_cond_locked(self._cond, self._register_token_locked, tok, tx)
+        self._manager._register_executor_token(tok)
+        return tok
+
+    def _mark_token_done_locked(self, tok: _TrackedExecutorToken) -> None:
+        tok.done = True
+        self._inflight_tokens.discard(tok)
+        if not self._inflight_tokens:
+            self._cond.notify_all()
+
+    def _mark_token_done(self, tok: _TrackedExecutorToken) -> None:
+        _run_cond_locked(self._cond, self._mark_token_done_locked, tok)
+        tok.done_event.set()
+        self._manager._discard_executor_token(tok)
+
+    def _record_future(
+        self, tok: _TrackedExecutorToken, fut: concurrent.futures.Future
+    ) -> None:
+        tok.future = fut
+        if not self.futures or self.futures[-1] is not fut:
+            self.futures.append(fut)
+        self._manager._track_executor_future(fut)
+
+        def _on_fut_done(done_fut: concurrent.futures.Future, _tok=tok) -> None:
+            if done_fut.cancelled():
+                self._mark_token_done(_tok)
+
+        fut.add_done_callback(_on_fut_done)
+        if fut.cancelled():
+            self._mark_token_done(tok)
+
+    def _wait_inflight_locked(self) -> None:
+        while self._inflight_tokens:
+            self._cond.wait()
+
+    def _cancel_and_drain(self, *, force_cancel: bool) -> None:
+        if force_cancel:
+            for tok in list(self._tokens):
+                f = tok.future
+                if f is not None and f.cancel():
+                    self._mark_token_done(tok)
+            for f in list(self.futures):
+                f.cancel()
+        if self.drain_on_exit:
+            _run_cond_locked(self._cond, self._wait_inflight_locked)
+        self._drained = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._cancel_and_drain(force_cancel=(exc_type is not None))
+
+
+class _DrainGuardFallback:
+    """Outer fallback guaranteeing ``_ExecutorFuturesDrainGuard`` drains even
+    if an async ``BaseException`` hits ``with guard:`` exit or ``__exit__``."""
+
+    __slots__ = ("_guard",)
+
+    def __init__(self, guard: _ExecutorFuturesDrainGuard):
+        self._guard = guard
+
+    def __enter__(self):
+        return self._guard
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if not self._guard._drained:
+            self._guard._cancel_and_drain(force_cancel=True)
+
+
+class TransferWorkerHealth:
+    """What the prefill scheduler polls about the mooncake transfer workers.
+
+    A worker that died, or sits on one chunk past ``stall_timeout``, hangs every
+    room hashed to its queue shard while the rank looks healthy, and leaves its
+    writes unknown, so the scheduler fails rather than reuse any of those pages.
+    """
+
+    def __init__(self, stall_timeout: float) -> None:
+        self.stall_timeout = stall_timeout
+        self.workers: List[threading.Thread] = []
+        self.error: Optional[str] = None
+        # worker index -> monotonic start of the chunk it is transferring
+        self.busy_since: Dict[int, float] = {}
+
+    def check(self) -> None:
+        error = self.error
+        if error is None:
+            error = next(
+                (
+                    f"transfer worker {index} exited"
+                    for index, worker in enumerate(self.workers)
+                    if not worker.is_alive()
+                ),
+                None,
+            )
+        if error is None and self.stall_timeout > 0:
+            now = time.monotonic()
+            for index, started in list(self.busy_since.items()):
+                if now - started >= self.stall_timeout:
+                    error = (
+                        f"transfer worker {index} made no progress for "
+                        f"{self.stall_timeout}s"
+                    )
+                    break
+        if error is not None:
+            self.error = error
+            raise RuntimeError(f"Mooncake transfer unhealthy: {error}")
 
 
 # decode
@@ -256,6 +540,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Set while this manager runs prefill transfer workers.
+    transfer_health: Optional[TransferWorkerHealth] = None
 
     def __init__(
         self,
@@ -271,6 +557,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             enable_custom_mem_pool, custom_mem_pool_type
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        self._rdma_fence_lock = threading.Lock()
+        self._rdma_fence_generation: int = 0
+        self.prefill_epoch_lock = threading.Lock()
+        self.prefill_boot_epochs: Dict[str, str] = {}
+        self.prefill_restarted_epochs: Dict[str, deque] = {}
+        self.prefill_lost_monotonic: Dict[str, float] = {}
+        self.prefill_fenced_monotonic: Dict[str, float] = {}
         self.init_engine()
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -281,6 +574,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        self._transfer_worker_threads: List[threading.Thread] = []
+        self._executor_futures_lock = threading.RLock()
+        self._active_executor_futures: Set[concurrent.futures.Future] = set()
+        self._active_executor_tokens: Set[_TrackedExecutorToken] = set()
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -319,7 +616,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
-            self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
             transfer_thread_pool_size = (
@@ -347,6 +643,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_buffers(len(self.transfer_queues))
+            self.transfer_health = TransferWorkerHealth(
+                stall_timeout=envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+            )
             for i, (queue, executor) in enumerate(
                 zip(self.transfer_queues, self.executors)
             ):
@@ -369,6 +668,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 t.start()
                 self._worker_threads.append(t)
+                self._transfer_worker_threads.append(t)
+                self.transfer_health.workers.append(t)
+            # Decode messages consult the staging context, queues and worker
+            # health, so accept them only once all of that exists.
+            self.start_prefill_thread()
             if self.enable_failed_session_probe:
                 self._failed_session_probe_shutdown = threading.Event()
                 t = threading.Thread(
@@ -425,15 +729,285 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ptrs, lens = zip(*regions)
             self.engine.batch_register(list(ptrs), list(lens))
 
+    @property
+    def rdma_fence_generation(self) -> int:
+        return self._rdma_fence_generation
+
     def deregister_buffer_to_engine(self):
         regions = self._registerable_regions()
         if regions:
             ptrs, _ = zip(*regions)
-            self.engine.batch_deregister(list(ptrs))
+            ret = self.engine.batch_deregister(list(ptrs))
+            if ret in (0, None):
+                with self._rdma_fence_lock:
+                    self._rdma_fence_generation += 1
+        else:
+            with self._rdma_fence_lock:
+                self._rdma_fence_generation += 1
 
         if hasattr(self, "connection_pool"):
             with self.connection_lock:
                 self.connection_pool.clear()
+
+    def _evict_peer_connections(self, bootstrap_addr: Optional[str]) -> None:
+        """Evict cached connection and session metadata for one peer or all peers."""
+        if hasattr(self, "connection_pool"):
+            with self.connection_lock:
+                if bootstrap_addr is None:
+                    self.connection_pool.clear()
+                else:
+                    prefix = f"{bootstrap_addr}_"
+                    stale_keys = [
+                        k
+                        for k in self.connection_pool
+                        if k == bootstrap_addr or k.startswith(prefix)
+                    ]
+                    for k in stale_keys:
+                        del self.connection_pool[k]
+                    if hasattr(self, "prefill_info_table"):
+                        self.prefill_info_table.pop(bootstrap_addr, None)
+        if bootstrap_addr is not None and hasattr(self, "session_pool"):
+            session_lock = getattr(self, "session_pool_lock", None)
+            if session_lock is not None:
+                with session_lock:
+                    self.session_pool.pop(bootstrap_addr, None)
+            else:
+                self.session_pool.pop(bootstrap_addr, None)
+
+    def fence_rdma_destinations(
+        self,
+        bootstrap_addr: Optional[str] = None,
+        *,
+        session_endpoints: Optional[Tuple[Tuple[str, int], ...]] = None,
+    ) -> bool:
+        """Revoke and re-register local RDMA destination buffers to fence stale remote writers."""
+        del session_endpoints
+        with self._rdma_fence_lock:
+            regions = self._registerable_regions()
+            if regions:
+                ptrs, lens = zip(*regions)
+                try:
+                    dereg_ret = self.engine.batch_deregister(list(ptrs))
+                except Exception:
+                    logger.exception(
+                        "Exception revoking RDMA destination registrations for %s; "
+                        "keeping quarantined KV pages fenced out of reuse.",
+                        bootstrap_addr or "all peers",
+                    )
+                    return False
+                if dereg_ret not in (0, None):
+                    logger.error(
+                        "Failed to revoke RDMA destination registrations for %s (rc=%s); "
+                        "keeping quarantined KV pages fenced out of reuse.",
+                        bootstrap_addr or "all peers",
+                        dereg_ret,
+                    )
+                    return False
+
+            self._evict_peer_connections(bootstrap_addr)
+            self._rdma_fence_generation += 1
+            if bootstrap_addr:
+                with self.prefill_epoch_lock:
+                    self.prefill_fenced_monotonic[bootstrap_addr] = time.monotonic()
+
+            if regions:
+                ptrs, lens = zip(*regions)
+                try:
+                    reg_ret = self.engine.batch_register(list(ptrs), list(lens))
+                except Exception:
+                    logger.exception(
+                        "RDMA destination revocation succeeded for %s but "
+                        "re-registration raised an exception.",
+                        bootstrap_addr or "all peers",
+                    )
+                else:
+                    if reg_ret not in (0, None):
+                        logger.error(
+                            "RDMA destination revocation succeeded for %s but "
+                            "re-registration failed (rc=%s).",
+                            bootstrap_addr or "all peers",
+                            reg_ret,
+                        )
+            return True
+
+    def _record_prefill_boot_epoch(self, bootstrap_addr: str, boot_epoch: str) -> bool:
+        """Record a prefill peer boot epoch; return True if an older epoch was superseded."""
+        if not boot_epoch:
+            return False
+        with self.prefill_epoch_lock:
+            prev_epoch = self.prefill_boot_epochs.get(bootstrap_addr)
+            if prev_epoch is not None and prev_epoch != boot_epoch:
+                history = self.prefill_restarted_epochs.get(bootstrap_addr)
+                if not isinstance(history, deque) or (
+                    history.maxlen != _MAX_RESTARTED_EPOCHS_PER_PEER
+                ):
+                    history = deque(
+                        history or (), maxlen=_MAX_RESTARTED_EPOCHS_PER_PEER
+                    )
+                    self.prefill_restarted_epochs[bootstrap_addr] = history
+                if prev_epoch in history:
+                    history.remove(prev_epoch)
+                history.append(prev_epoch)
+                self.prefill_boot_epochs[bootstrap_addr] = boot_epoch
+                self.prefill_lost_monotonic.pop(bootstrap_addr, None)
+                if hasattr(self, "prefill_lost_at"):
+                    self.prefill_lost_at.pop(bootstrap_addr, None)
+                return True
+            self.prefill_boot_epochs[bootstrap_addr] = boot_epoch
+            return False
+
+    def get_prefill_boot_epoch(self, bootstrap_addr: str) -> Optional[str]:
+        with self.prefill_epoch_lock:
+            return self.prefill_boot_epochs.get(bootstrap_addr)
+
+    def is_prefill_peer_restarted(
+        self, bootstrap_addr: str, boot_epoch: Optional[str]
+    ) -> bool:
+        if not boot_epoch:
+            return False
+        with self.prefill_epoch_lock:
+            return boot_epoch in self.prefill_restarted_epochs.get(bootstrap_addr, ())
+
+    def confirm_prefill_fenced(
+        self, bootstrap_addr: str, *, monotonic_now: Optional[float] = None
+    ) -> None:
+        """Record explicit transport or peer teardown fencing at a monotonic timestamp."""
+        ts = time.monotonic() if monotonic_now is None else float(monotonic_now)
+        with self.prefill_epoch_lock:
+            self.prefill_fenced_monotonic[bootstrap_addr] = ts
+
+    def is_quarantine_writer_fenced(self, receiver) -> bool:
+        """Return True only when remote RDMA writes for receiver are provably stopped."""
+        rec_fence_gen = getattr(receiver, "rdma_fence_generation", None)
+        if (
+            isinstance(rec_fence_gen, int)
+            and self._rdma_fence_generation > rec_fence_gen
+        ):
+            return True
+
+        peer_epoch = getattr(receiver, "prefill_boot_epoch", None)
+        if peer_epoch is not None and self.is_prefill_peer_restarted(
+            receiver.bootstrap_addr, peer_epoch
+        ):
+            return True
+
+        publish_mono = getattr(receiver, "publish_monotonic_time", None)
+        if (
+            isinstance(publish_mono, (int, float))
+            and not isinstance(publish_mono, bool)
+            and math.isfinite(publish_mono)
+            and publish_mono > 0.0
+        ):
+            with self.prefill_epoch_lock:
+                fenced_mono = self.prefill_fenced_monotonic.get(receiver.bootstrap_addr)
+            if isinstance(fenced_mono, (int, float)) and fenced_mono >= publish_mono:
+                return True
+
+        return False
+
+    def _handle_node_failure(self, failed_bootstrap_addr: str):
+        super()._handle_node_failure(failed_bootstrap_addr)
+        with self.prefill_epoch_lock:
+            self.prefill_lost_monotonic[failed_bootstrap_addr] = time.monotonic()
+
+    def _start_heartbeat_checker_thread(self) -> threading.Thread:
+        """Monitor active and recently lost prefill peers, tracking boot-epoch changes."""
+
+        def heartbeat_checker():
+            while not self._heartbeat_shutdown.is_set():
+                if self._heartbeat_shutdown.wait(self.heartbeat_interval):
+                    break
+                with self.connection_lock:
+                    active_addrs = set(self.prefill_info_table.keys())
+                with self.prefill_epoch_lock:
+                    tracked_addrs = (
+                        set(self.prefill_boot_epochs.keys())
+                        | set(self.prefill_lost_monotonic.keys())
+                    )
+                addresses = list(active_addrs | tracked_addrs)
+
+                for bootstrap_addr in addresses:
+                    is_active = bootstrap_addr in active_addrs
+                    try:
+                        with self.session_pool_lock:
+                            session = self.session_pool[bootstrap_addr]
+                        response = session.get(
+                            f"http://{bootstrap_addr}/health",
+                            timeout=(2, 3),
+                            headers={"Connection": "keep-alive"},
+                        )
+                        if response.status_code == 200:
+                            boot_epoch = response.headers.get(
+                                _PREFILL_BOOT_EPOCH_HEADER
+                            )
+                            restarted = False
+                            if boot_epoch:
+                                restarted = self._record_prefill_boot_epoch(
+                                    bootstrap_addr, boot_epoch
+                                )
+                            if restarted:
+                                logger.warning(
+                                    "Detected prefill boot-epoch change on %s; "
+                                    "evicting stale connections for old peer process.",
+                                    bootstrap_addr,
+                                )
+                                if is_active:
+                                    self._handle_node_failure(bootstrap_addr)
+                                    with self.session_pool_lock:
+                                        self.session_pool.pop(bootstrap_addr, None)
+                                # The new epoch is healthy; do not retain loss state
+                                # for the newly booted replacement process.
+                                with self.prefill_epoch_lock:
+                                    self.prefill_lost_monotonic.pop(
+                                        bootstrap_addr, None
+                                    )
+                                if hasattr(self, "prefill_lost_at"):
+                                    self.prefill_lost_at.pop(bootstrap_addr, None)
+                            elif boot_epoch:
+                                # Same prefill process answered healthy; clear stale
+                                # control-plane partition loss state.
+                                with self.prefill_epoch_lock:
+                                    self.prefill_lost_monotonic.pop(
+                                        bootstrap_addr, None
+                                    )
+                                if hasattr(self, "prefill_lost_at"):
+                                    self.prefill_lost_at.pop(bootstrap_addr, None)
+                            if is_active:
+                                self.heartbeat_failures[bootstrap_addr] = 0
+                                self._on_heartbeat_success(bootstrap_addr)
+                        elif is_active:
+                            logger.info(
+                                f"Attempting to reconnect to {bootstrap_addr}..."
+                            )
+                            self.heartbeat_failures[bootstrap_addr] = (
+                                self.heartbeat_failures.get(bootstrap_addr, 0) + 1
+                            )
+                    except Exception:
+                        if is_active:
+                            logger.info(
+                                f"Attempting to reconnect to {bootstrap_addr}..."
+                            )
+                            self.heartbeat_failures[bootstrap_addr] = (
+                                self.heartbeat_failures.get(bootstrap_addr, 0) + 1
+                            )
+
+                    if (
+                        is_active
+                        and self.heartbeat_failures.get(bootstrap_addr, 0)
+                        >= self.max_failures
+                    ):
+                        self._handle_node_failure(bootstrap_addr)
+                        with self.session_pool_lock:
+                            if bootstrap_addr in self.session_pool:
+                                del self.session_pool[bootstrap_addr]
+
+        t = threading.Thread(
+            target=heartbeat_checker,
+            name="HeartbeatChecker",
+            daemon=True,
+        )
+        t.start()
+        return t
 
     def teardown(self) -> None:
         """Stop worker threads and release transport resources so this
@@ -443,6 +1017,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         here; only mooncake-side registrations / sockets are released.
         """
         self._stopped = True
+        self._stop_liveness_reporter()
+        # Workers stopped on purpose are not a transfer failure.
+        self.transfer_health = None
 
         # Stop the failed-session probe loop (PREFILL role) if running.
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
@@ -455,68 +1032,290 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             heartbeat_shutdown.set()
 
         # Transfer workers (PREFILL role) park in FastQueue.get(), which has no
-        # timeout; push a None sentinel per shard to wake and stop them so the
-        # join below returns instead of leaking the thread.
-        for queue in getattr(self, "transfer_queues", []):
-            try:
-                queue.put(None)
-            except Exception:
-                logger.exception(
-                    "Failed to signal mooncake transfer worker on teardown"
+        # timeout. Atomically stop new queue publications, detach pending tasks,
+        # preserve/insert a None stop sentinel per live consumer, notify, and
+        # release detached pooled leases BEFORE joining workers (P1-5).
+        transfer_queues = list(getattr(self, "transfer_queues", []))
+        transfer_workers = list(getattr(self, "_transfer_worker_threads", []))
+        all_workers = list(getattr(self, "_worker_threads", []))
+        tracked_transfer_workers = transfer_workers if transfer_workers else all_workers
+        detached_chunks = []
+        for idx, queue in enumerate(transfer_queues):
+            worker_alive = (
+                tracked_transfer_workers[idx].is_alive()
+                if idx < len(tracked_transfer_workers)
+                else True
+            )
+            cap_q = _CatchExc(Exception)
+            with cap_q:
+                close_and_drain = getattr(queue, "close_and_drain", None)
+                if callable(close_and_drain):
+                    detached_chunks.extend(
+                        close_and_drain(live_consumers=1 if worker_alive else 0)
+                    )
+                else:
+                    queue.put(None)
+            if cap_q.exc is not None:
+                logger.error(
+                    "Failed to signal mooncake transfer worker on teardown",
+                    exc_info=cap_q.exc,
+                )
+        for chunk in detached_chunks:
+            indices_event = getattr(chunk, "indices_event", None)
+            if indices_event is not None and hasattr(indices_event, "release"):
+                chunk.indices_event = None
+                cap_rel = _CatchExc(Exception)
+                with cap_rel:
+                    indices_event.release()
+                if cap_rel.exc is not None:
+                    logger.error(
+                        "Failed to release detached early-send lease during teardown",
+                        exc_info=cap_rel.exc,
+                    )
+
+        # Shutdown thread pool executors (PREFILL role) WITHOUT removing queued
+        # work items (cancel_futures=False): stops new submissions while letting
+        # pool workers transition cancelled items to CANCELLED_AND_NOTIFIED and
+        # preventing CPython 3.12's cancel_futures=True hang in wait()/as_completed()
+        # (P1-1). Keep self.executors intact until all work exits below.
+        executors = list(getattr(self, "executors", []))
+        for executor in executors:
+            cap_ex = _CatchExc(Exception)
+            with cap_ex:
+                cap_te = _CatchExc(TypeError)
+                with cap_te:
+                    executor.shutdown(wait=False, cancel_futures=False)
+                if cap_te.exc is not None:
+                    # Python < 3.9 does not support cancel_futures
+                    executor.shutdown(wait=False)
+            if cap_ex.exc is not None:
+                logger.error(
+                    "Failed to shutdown executor on teardown", exc_info=cap_ex.exc
                 )
 
-        # Shutdown thread pool executors (PREFILL role).
-        for executor in getattr(self, "executors", []):
-            try:
-                executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                # Python < 3.9 does not support cancel_futures
-                executor.shutdown(wait=False)
-            except Exception:
-                logger.exception("Failed to shutdown executor on teardown")
+        # Cancel currently tracked queued futures immediately so waiting listed
+        # workers wake via done callbacks without running unstarted tasks.
+        fut_lock = getattr(self, "_executor_futures_lock", None)
+        active_futs = getattr(self, "_active_executor_futures", None)
+        if active_futs is not None:
+            if fut_lock is not None:
+                early_pending = _run_cond_locked(
+                    fut_lock, lambda: [f for f in active_futs if not f.done()]
+                )
+            else:
+                early_pending = [f for f in list(active_futs) if not f.done()]
+            for fut in early_pending:
+                fut.cancel()
+
+        join_timeout = float(getattr(self, "_teardown_join_timeout_s", 3.0))
+
+        # Join EVERY listed worker (transfer, bootstrap recv, probe) before
+        # touching sockets: ZMQ sockets aren't thread-safe, so never close
+        # server_socket or drop handles while any worker thread is still alive.
+        seen_worker_ids = set()
+        joined_workers = []
+        for t in list(getattr(self, "_worker_threads", [])) + list(
+            getattr(self, "_transfer_worker_threads", [])
+        ):
+            if id(t) not in seen_worker_ids:
+                seen_worker_ids.add(id(t))
+                joined_workers.append(t)
+        for t in joined_workers:
+            t.join(timeout=join_timeout)
+
+        # Drain tracked outstanding executor futures AND pre-registered tokens
+        # (including early returns from _await_transfer_futures and interrupted
+        # submissions before future receipt) via done callbacks/events and join
+        # all pool worker threads before touching transport resources.
+        active_tokens = getattr(self, "_active_executor_tokens", None)
+        if active_futs is not None:
+            if fut_lock is not None:
+                pending_futures = _run_cond_locked(
+                    fut_lock, lambda: [f for f in active_futs if not f.done()]
+                )
+            else:
+                pending_futures = [f for f in list(active_futs) if not f.done()]
+        else:
+            pending_futures = []
+        if active_tokens is not None:
+            if fut_lock is not None:
+                pending_tokens = _run_cond_locked(
+                    fut_lock, lambda: [tok for tok in active_tokens if not tok.done]
+                )
+            else:
+                pending_tokens = [tok for tok in list(active_tokens) if not tok.done]
+        else:
+            pending_tokens = []
+        for fut in pending_futures:
+            fut.cancel()
+        for tok in pending_tokens:
+            if tok.future is not None and tok.future.cancel():
+                tok.guard._mark_token_done(tok)
+
+        drain_deadline = time.monotonic() + join_timeout
+        if pending_futures:
+            remaining = max(0.0, drain_deadline - time.monotonic())
+            wait_fn = getattr(self, "_wait_futures_done", None)
+            if callable(wait_fn):
+                wait_fn(pending_futures, timeout=remaining)
+            else:
+                done_cond = threading.Condition()
+                rem_cnt = len(pending_futures)
+
+                def _on_fut_done(_f):
+                    nonlocal rem_cnt
+                    with done_cond:
+                        rem_cnt -= 1
+                        if rem_cnt <= 0:
+                            done_cond.notify_all()
+
+                for f in pending_futures:
+                    f.add_done_callback(_on_fut_done)
+                with done_cond:
+                    while rem_cnt > 0:
+                        rem = drain_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        done_cond.wait(timeout=rem)
+        for tok in pending_tokens:
+            if not tok.done:
+                remaining = max(0.0, drain_deadline - time.monotonic())
+                tok.done_event.wait(timeout=remaining)
+
+        seen_exec_thread_ids = set()
+        exec_threads = []
+        for executor in executors:
+            raw_threads = getattr(executor, "_threads", None)
+            if raw_threads:
+                for t in list(raw_threads):
+                    if id(t) not in seen_exec_thread_ids:
+                        seen_exec_thread_ids.add(id(t))
+                        exec_threads.append(t)
+        for t in exec_threads:
+            remaining = max(0.0, drain_deadline - time.monotonic())
+            t.join(timeout=remaining)
+
+        still_alive_workers = [t for t in joined_workers if t.is_alive()]
+        still_alive_transfer = [
+            (idx, t)
+            for idx, t in enumerate(tracked_transfer_workers)
+            if t.is_alive()
+        ]
+        still_pending_futures = [f for f in pending_futures if not f.done()]
+        if active_futs is not None:
+            def _collect_pending_futs():
+                for f in list(active_futs):
+                    if f.done():
+                        active_futs.discard(f)
+                    elif f not in still_pending_futures:
+                        still_pending_futures.append(f)
+
+            if fut_lock is not None:
+                _run_cond_locked(fut_lock, _collect_pending_futs)
+            else:
+                _collect_pending_futs()
+        still_pending_tokens = [tok for tok in pending_tokens if not tok.done]
+        if active_tokens is not None:
+            def _collect_pending_tokens():
+                for tok in list(active_tokens):
+                    if tok.done:
+                        active_tokens.discard(tok)
+                    elif tok not in still_pending_tokens:
+                        still_pending_tokens.append(tok)
+
+            if fut_lock is not None:
+                _run_cond_locked(fut_lock, _collect_pending_tokens)
+            else:
+                _collect_pending_tokens()
+        still_alive_exec_threads = [t for t in exec_threads if t.is_alive()]
+
+        if (
+            still_alive_workers
+            or still_pending_futures
+            or still_pending_tokens
+            or still_alive_exec_threads
+        ):
+            if still_alive_transfer:
+                if transfer_workers:
+                    target_queues = [
+                        transfer_queues[idx]
+                        for idx, _ in still_alive_transfer
+                        if idx < len(transfer_queues)
+                    ]
+                else:
+                    target_queues = transfer_queues
+                for queue in target_queues:
+                    ensure_stop = getattr(queue, "ensure_stop_sentinel", None)
+                    if callable(ensure_stop):
+                        ensure_stop(min_sentinels=1)
+            raise RuntimeError(
+                "MooncakeKVManager teardown timed out with "
+                f"{len(still_alive_workers)} live worker(s) "
+                f"({len(still_alive_transfer)} transfer worker(s)), "
+                f"{len(still_pending_futures)} pending executor future(s), "
+                f"{len(still_pending_tokens)} pending executor token(s), "
+                f"{len(still_alive_exec_threads)} live executor thread(s); "
+                "keeping queue/thread/executor handles and sockets intact and aborting teardown."
+            )
+
+        self._worker_threads = []
+        self._transfer_worker_threads = []
         self.executors = []
 
-        # Join workers before touching their sockets: ZMQ sockets aren't
-        # thread-safe, so don't close server_socket while a worker may poll it.
-        for t in self._worker_threads:
-            t.join(timeout=3.0)
-        self._worker_threads = []
+        # All transfer workers have exited; drain any residual detached leases.
+        for queue in transfer_queues:
+            close_and_drain = getattr(queue, "close_and_drain", None)
+            if callable(close_and_drain):
+                for chunk in close_and_drain(live_consumers=0):
+                    indices_event = getattr(chunk, "indices_event", None)
+                    if indices_event is not None and hasattr(indices_event, "release"):
+                        chunk.indices_event = None
+                        indices_event.release()
 
         # Drop the queues so their buffered tasks/senders are released too.
         self.transfer_queues = []
 
         # Close cached PUSH sockets (used by _connect for status sync).
-        with self._socket_lock:
+        def _close_cached_sockets():
             for sock in self._socket_cache.values():
-                try:
+                with _CatchExc(Exception):
                     sock.close(linger=0)
-                except Exception:
-                    pass
             for monitor in self._monitor_cache.values():
-                try:
+                with _CatchExc(Exception):
                     monitor.close()
-                except Exception:
-                    pass
             self._socket_cache.clear()
             self._monitor_cache.clear()
 
-        try:
+        _run_cond_locked(self._socket_lock, _close_cached_sockets)
+
+        cap_srv = _CatchExc(Exception)
+        with cap_srv:
             self.server_socket.close(linger=0)
-        except Exception:
-            logger.exception("Failed to close mooncake server_socket during teardown")
+        if cap_srv.exc is not None:
+            logger.error(
+                "Failed to close mooncake server_socket during teardown",
+                exc_info=cap_srv.exc,
+            )
 
         # destroy() force-closes every socket in the context; plain term()
         # would block waiting on them.
-        try:
+        cap_ctx = _CatchExc(Exception)
+        with cap_ctx:
             self._zmq_ctx.destroy(linger=0)
-        except Exception:
-            logger.exception("Failed to destroy mooncake zmq context during teardown")
+        if cap_ctx.exc is not None:
+            logger.error(
+                "Failed to destroy mooncake zmq context during teardown",
+                exc_info=cap_ctx.exc,
+            )
 
         # Deregister memory from the transfer engine.
-        try:
+        cap_dereg = _CatchExc(Exception)
+        with cap_dereg:
             self.deregister_buffer_to_engine()
-        except Exception:
-            logger.exception("Failed to deregister buffers during teardown")
+        if cap_dereg.exc is not None:
+            logger.error(
+                "Failed to deregister buffers during teardown", exc_info=cap_dereg.exc
+            )
 
         logger.info(
             "MooncakeKVManager torn down (was role=%s)",
@@ -1014,6 +1813,367 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return False, mismatch
         return fully_checked, None
 
+    def _build_generic_kvcache_blocks(
+        self,
+        *,
+        src_data_ptrs: list[int],
+        dst_data_ptrs: list[int],
+        item_lens: list[int],
+        prefill_data_indices: npt.NDArray[np.int32],
+        dst_data_indices: npt.NDArray[np.int32],
+        state_type: Optional[StateType] = None,
+        force_flat: bool = False,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
+        dst_item_lens: list[int] | None = None,
+    ) -> Tuple[Optional[List[Tuple[int, int, int]]], Optional[str]]:
+        """Build contiguous RDMA (src_addr, dst_addr, length) blocks for a flat
+        or equal-TP generic KV/state transfer without issuing any transport call."""
+        prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
+            prefill_data_indices, dst_data_indices
+        )
+        has_layer_ids = bool(src_layer_ids or dst_layer_ids)
+        if _uses_flat_entry_layout(
+            mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
+            force_flat=force_flat,
+            has_layer_ids=has_layer_ids,
+            state_type=state_type,
+            num_src_entries=len(src_data_ptrs),
+            num_dst_entries=len(dst_data_ptrs),
+        ):
+            if has_layer_ids:
+                pairs = build_transfer_entry_pairs(
+                    src_layer_ids,
+                    dst_layer_ids,
+                    len(src_data_ptrs),
+                    len(dst_data_ptrs),
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+                layers_params = [
+                    (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i])
+                    for i, j in pairs
+                    if not is_elided_entry(
+                        item_lens[i],
+                        dst_item_lens,
+                        j,
+                        allow_dst_elision=state_type == StateType.DSA,
+                    )
+                ]
+            else:
+                src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
+                    self.get_mla_kv_ptrs_with_pp(
+                        src_data_ptrs, dst_data_ptrs, state_type
+                    )
+                )
+                mapped_dst_lens = None
+                if dst_item_lens is not None:
+                    _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                        item_lens, dst_item_lens, state_type
+                    )
+                layers_params = [
+                    (
+                        src_kv_ptrs[layer_id],
+                        dst_kv_ptrs[layer_id],
+                        item_lens[layer_id],
+                    )
+                    for layer_id in range(layers_current_pp_stage)
+                    if not is_elided_entry(
+                        item_lens[layer_id],
+                        mapped_dst_lens,
+                        layer_id,
+                        allow_dst_elision=state_type == StateType.DSA,
+                    )
+                ]
+        else:
+            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
+                self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+            )
+            if layers_current_pp_stage > len(dst_k_ptrs):
+                err = (
+                    "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
+                    f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k_ptrs)}"
+                )
+                logger.error(err)
+                return None, err
+            layers_params = [
+                (
+                    src_k_ptrs[layer_id],
+                    dst_k_ptrs[layer_id],
+                    item_lens[layer_id],
+                )
+                for layer_id in range(layers_current_pp_stage)
+            ] + [
+                (
+                    src_v_ptrs[layer_id],
+                    dst_v_ptrs[layer_id],
+                    item_lens[layers_current_pp_stage + layer_id],
+                )
+                for layer_id in range(layers_current_pp_stage)
+            ]
+
+        transfer_blocks: List[Tuple[int, int, int]] = []
+        for src_ptr, dst_ptr, item_len in layers_params:
+            for prefill_index, decode_index in zip(prefill_kv_blocks, dst_kv_blocks):
+                src_addr = src_ptr + int(prefill_index[0]) * item_len
+                dst_addr = dst_ptr + int(decode_index[0]) * item_len
+                length = item_len * len(prefill_index)
+                transfer_blocks.append((src_addr, dst_addr, length))
+        return transfer_blocks, None
+
+    def _can_coalesce_last_chunk(
+        self,
+        kv_chunk: TransferKVChunk,
+        target_rank_registration_info: KVArgsRegisterInfo,
+        *,
+        is_dcp_transfer: bool,
+        skip_state: bool,
+        dst_device_kv_indices: Optional[npt.NDArray[np.int32]],
+    ) -> bool:
+        """Whether this last_chunk's GPU-HBM KV and generic state transfers can
+        be merged into a single homogeneous batch_transfer_sync call.
+
+        CPU-resident aux metadata stays in send_aux to avoid mixing host-DRAM
+        and GPU-HBM memory domains in one Mooncake batch call.
+        """
+        if not envs.SGLANG_OPT_MOONCAKE_COALESCE_LAST_CHUNK.get():
+            return False
+        if not kv_chunk.is_last_chunk or not kv_chunk.state_indices or skip_state:
+            return False
+        if (
+            is_dcp_transfer
+            or self.enable_staging
+            or self.enable_custom_mem_pool
+            or self.max_transfer_batch_indices > 0
+            or dst_device_kv_indices is not None
+        ):
+            return False
+        if not (
+            self.is_mla_backend
+            or self.is_hybrid_mla_backend
+            or self.attn_tp_size == target_rank_registration_info.dst_attn_tp_size
+        ):
+            return False
+
+        state_types = getattr(self.kv_args, "state_types", [])
+        if not state_types:
+            return False
+        has_heterogeneous_attn_tp = (
+            self.attn_tp_size != target_rank_registration_info.dst_attn_tp_size
+        )
+        for i, st in enumerate(state_types):
+            indices = (
+                kv_chunk.state_indices[i] if i < len(kv_chunk.state_indices) else None
+            )
+            if indices is None:
+                continue
+            if not self._is_generic_kvcache_state_type(st):
+                return False
+            is_qwen4_qsa_state = st in (
+                StateType.QSA_PENDING,
+                StateType.QSA_COMPRESSED,
+            )
+            slice_kv_heads = (
+                has_heterogeneous_attn_tp
+                and not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and not is_qwen4_qsa_state
+            )
+            if slice_kv_heads:
+                return False
+        return True
+
+    def _send_coalesced_last_chunk(
+        self,
+        *,
+        req: TransferInfo,
+        kv_chunk: TransferKVChunk,
+        target_rank_registration_info: KVArgsRegisterInfo,
+        chunked_dst_kv_indice: npt.NDArray[np.int32],
+        skip_kv: bool,
+    ) -> Tuple[int, Optional[str], bool]:
+        """Validate all KV + generic state components upfront and submit them
+        in a single GPU-HBM batch_transfer_sync call.
+
+        Returns ``(rc, failure_reason, already_concluded)``.
+        """
+        transfer_blocks: List[Tuple[int, int, int]] = []
+
+        if (
+            len(kv_chunk.prefill_kv_indices) > 0
+            and self.kv_args.kv_data_ptrs
+            and not skip_kv
+        ):
+            self._validate_envelope_kv_layout(
+                target_rank_registration_info.dst_kv_ptrs,
+                target_rank_registration_info.dst_kv_item_len,
+                target_rank_registration_info.dst_attn_tp_size,
+            )
+            kv_blocks, err = self._build_generic_kvcache_blocks(
+                src_data_ptrs=self.kv_args.kv_data_ptrs,
+                dst_data_ptrs=target_rank_registration_info.dst_kv_ptrs,
+                item_lens=self.kv_args.kv_item_lens,
+                prefill_data_indices=kv_chunk.prefill_kv_indices,
+                dst_data_indices=chunked_dst_kv_indice,
+                force_flat=get_memory().enable_unified_memory,
+                src_layer_ids=self.kv_args.kv_layer_ids,
+                dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
+            )
+            if err is not None or kv_blocks is None:
+                return -1, err or "Failed to build KV transfer blocks", False
+            transfer_blocks.extend(kv_blocks)
+
+        state_types = getattr(self.kv_args, "state_types", [])
+        has_heterogeneous_attn_tp = (
+            self.attn_tp_size != target_rank_registration_info.dst_attn_tp_size
+        )
+        for i, st in enumerate(state_types):
+            indices = (
+                kv_chunk.state_indices[i] if i < len(kv_chunk.state_indices) else None
+            )
+            if indices is None:
+                continue
+            src_data_ptrs = self.kv_args.state_data_ptrs[i]
+            src_item_lens = self.kv_args.state_item_lens[i]
+            src_state_layer_ids = (
+                self.kv_args.state_layer_ids[i]
+                if i < len(self.kv_args.state_layer_ids)
+                else []
+            )
+            dst_data_ptrs = (
+                target_rank_registration_info.dst_state_data_ptrs[i]
+                if i < len(target_rank_registration_info.dst_state_data_ptrs)
+                else []
+            )
+            dst_item_lens = (
+                target_rank_registration_info.dst_state_item_lens[i]
+                if i < len(target_rank_registration_info.dst_state_item_lens)
+                else []
+            )
+            dst_state_layer_ids = (
+                target_rank_registration_info.dst_state_layer_ids[i]
+                if i < len(target_rank_registration_info.dst_state_layer_ids)
+                else []
+            )
+            dst_indices = (
+                req.dst_state_indices[i] if i < len(req.dst_state_indices) else []
+            )
+
+            is_qwen4_qsa_state = st in (
+                StateType.QSA_PENDING,
+                StateType.QSA_COMPRESSED,
+            )
+            if is_qwen4_qsa_state:
+                if len(dst_item_lens) != len(dst_data_ptrs):
+                    raise RuntimeError(
+                        f"Replicated {st.upper()} destination pointer/item-length "
+                        "metadata is inconsistent: "
+                        f"dst ptrs={len(dst_data_ptrs)} lens={len(dst_item_lens)}"
+                    )
+                qsa_entry_pairs = build_transfer_entry_pairs(
+                    src_state_layer_ids,
+                    dst_state_layer_ids,
+                    len(src_data_ptrs),
+                    len(dst_data_ptrs),
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+                layout_mismatches = [
+                    (si, dj, src_item_lens[si], dst_item_lens[dj])
+                    for si, dj in qsa_entry_pairs
+                    if src_item_lens[si] != dst_item_lens[dj]
+                ]
+                if layout_mismatches:
+                    raise RuntimeError(
+                        f"Replicated {st.upper()} layout differs between mapped "
+                        f"prefill and decode entries: {layout_mismatches}"
+                    )
+            if has_heterogeneous_attn_tp and is_qwen4_qsa_state:
+                local_tp_rank_in_group = self.kv_args.engine_rank % self.attn_tp_size
+                if not should_send_replicated_state(
+                    src_attn_tp_size=self.attn_tp_size,
+                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                    local_tp_rank_in_group=local_tp_rank_in_group,
+                ):
+                    continue
+
+            src_indices = list(indices)
+            dst_indices_local = list(dst_indices)
+            if (
+                st == StateType.DSV4_REQUEST_STATE
+                and len(src_indices) == 0
+                and len(dst_indices_local) == 0
+            ):
+                continue
+            if len(src_indices) != len(dst_indices_local):
+                if self._requires_exact_state_index_match(st):
+                    raise RuntimeError(
+                        f"{st.upper()} state index length mismatch: "
+                        f"prefill={len(src_indices)}, dst={len(dst_indices_local)}"
+                    )
+                logger.warning(
+                    f"len(prefill_state_indices) = {len(src_indices)}, len(dst_state_indices) = {len(dst_indices_local)}"
+                )
+                if len(src_indices) > len(dst_indices_local):
+                    src_indices = src_indices[: len(dst_indices_local)]
+                else:
+                    dst_indices_local = dst_indices_local[: len(src_indices)]
+
+            force_flat = (
+                st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED)
+                or get_memory().enable_unified_memory
+            )
+            if (
+                dst_item_lens is not None
+                and req.mooncake_session_id not in self.state_strides_validated
+            ):
+                mismatch = self._state_stride_mismatch(
+                    src_data_ptrs=src_data_ptrs,
+                    dst_data_ptrs=dst_data_ptrs,
+                    item_lens=src_item_lens,
+                    dst_item_lens=dst_item_lens,
+                    state_type=st,
+                    force_flat=force_flat,
+                    src_layer_ids=src_state_layer_ids,
+                    dst_layer_ids=dst_state_layer_ids,
+                )
+                if mismatch is not None:
+                    logger.error(mismatch)
+                    self.conclude_failure(
+                        bootstrap_room=req.room,
+                        failure_reason=mismatch,
+                    )
+                    return -1, mismatch, True
+
+            state_blocks, err = self._build_generic_kvcache_blocks(
+                src_data_ptrs=src_data_ptrs,
+                dst_data_ptrs=dst_data_ptrs,
+                item_lens=src_item_lens,
+                prefill_data_indices=np.array(src_indices, dtype=np.int32),
+                dst_data_indices=np.array(dst_indices_local, dtype=np.int32),
+                state_type=st,
+                force_flat=force_flat,
+                src_layer_ids=src_state_layer_ids,
+                dst_layer_ids=dst_state_layer_ids,
+                dst_item_lens=dst_item_lens,
+            )
+            if err is not None or state_blocks is None:
+                return -1, err or f"Failed to build {st} transfer blocks", False
+            transfer_blocks.extend(state_blocks)
+
+        if self.request_status.get(kv_chunk.room, KVPoll.Failed) == KVPoll.Failed:
+            return -1, None, True
+
+        ret = self._transfer_data(req.mooncake_session_id, transfer_blocks)
+        if ret != 0:
+            return (
+                ret,
+                (
+                    f"Failed to send coalesced kv/state last chunk of {kv_chunk.room} to "
+                    f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
+                ),
+                False,
+            )
+        return 0, None, False
+
     def _send_kvcache_generic(
         self,
         mooncake_session_id: str,
@@ -1205,16 +2365,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.enable_custom_mem_pool
             and self.custom_mem_pool_type != "INTRA_NODE_NVLINK"
         ):
-            futures = [
-                executor.submit(
-                    process_layer,
-                    src_ptr,
-                    dst_ptr,
-                    item_len,
+            guard = self._make_executor_drain_guard(
+                drain_on_exit=bool(
+                    getattr(self, "enable_deferred_decode_kv_release", False)
                 )
-                for (src_ptr, dst_ptr, item_len) in layers_params
-            ]
-            return self._await_transfer_futures(futures)
+            )
+            with self._make_executor_drain_fallback(guard):
+                with guard:
+                    for src_ptr, dst_ptr, item_len in layers_params:
+                        self._submit_executor_task(
+                            executor,
+                            process_layer,
+                            src_ptr,
+                            dst_ptr,
+                            item_len,
+                            _guard=guard,
+                        )
+                    ret = self._await_transfer_futures(guard.futures)
+            return ret
         else:
             # Combining all layers' params in one batch transfer is more efficient
             # compared to using multiple threads. Preserve this legacy path unless
@@ -1322,16 +2490,199 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "must enable it and use the same page size and model spec."
             )
 
+    def _register_executor_token(self, tok: _TrackedExecutorToken) -> None:
+        fut_lock = getattr(self, "_executor_futures_lock", None)
+        if fut_lock is None:
+            fut_lock = threading.RLock()
+            self._executor_futures_lock = fut_lock
+        active = getattr(self, "_active_executor_tokens", None)
+        if active is None:
+            active = set()
+            self._active_executor_tokens = active
+        _run_cond_locked(
+            fut_lock, lambda: active.add(tok) if not tok.done else None
+        )
+
+    def _discard_executor_token(self, tok: _TrackedExecutorToken) -> None:
+        fut_lock = getattr(self, "_executor_futures_lock", None)
+        active = getattr(self, "_active_executor_tokens", None)
+        if active is None:
+            return
+        if fut_lock is not None:
+            _run_cond_locked(fut_lock, active.discard, tok)
+        else:
+            active.discard(tok)
+
+    def _make_executor_drain_guard(
+        self, *, drain_on_exit: bool
+    ) -> _ExecutorFuturesDrainGuard:
+        return _ExecutorFuturesDrainGuard(self, drain_on_exit=drain_on_exit)
+
+    @staticmethod
+    def _make_executor_drain_fallback(
+        guard: _ExecutorFuturesDrainGuard,
+    ) -> _DrainGuardFallback:
+        return _DrainGuardFallback(guard)
+
+    def _track_executor_future(self, future: concurrent.futures.Future) -> None:
+        """Track an executor future until completion so teardown cannot destroy
+        transport resources beneath still-running executor tasks (P1-3)."""
+        fut_lock = getattr(self, "_executor_futures_lock", None)
+        if fut_lock is None:
+            fut_lock = threading.RLock()
+            self._executor_futures_lock = fut_lock
+        active = getattr(self, "_active_executor_futures", None)
+        if active is None:
+            active = set()
+            self._active_executor_futures = active
+        if future.done():
+            return
+        _run_cond_locked(fut_lock, active.add, future)
+
+        def _on_done(done_fut: concurrent.futures.Future) -> None:
+            _run_cond_locked(fut_lock, active.discard, done_fut)
+
+        future.add_done_callback(_on_done)
+        if future.done():
+            _run_cond_locked(fut_lock, active.discard, future)
+
+    def _submit_executor_task(
+        self,
+        executor: concurrent.futures.ThreadPoolExecutor,
+        fn,
+        *args,
+        _out_futures: Optional[List[concurrent.futures.Future]] = None,
+        _guard: Optional[_ExecutorFuturesDrainGuard] = None,
+        **kwargs,
+    ) -> concurrent.futures.Future:
+        if getattr(self, "_stopped", False):
+            raise RuntimeError(
+                "MooncakeKVManager is stopped; refusing new executor task submission."
+            )
+        if getattr(executor, "_shutdown", False):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        if _guard is None:
+            fut = executor.submit(fn, *args, **kwargs)
+            if _out_futures is not None:
+                _out_futures.append(fut)
+            self._track_executor_future(fut)
+            return fut
+        tx = _SubmitTx(_guard, executor)
+        with tx:
+            tok = _guard.register_token(tx=tx)
+
+            def _run_tracked(_fn=fn, _args=args, _kwargs=kwargs, _tok=tok):
+                with _ExecutorTokenFinalize(_tok):
+                    return _fn(*_args, **_kwargs)
+
+            fut = executor.submit((tx.armed.append(1), _run_tracked)[1])
+            tx.future = fut
+            _guard._record_future(tok, fut)
+            if _out_futures is not None and (
+                not _out_futures or _out_futures[-1] is not fut
+            ):
+                _out_futures.append(fut)
+            return fut
+
+    @staticmethod
+    def _wait_futures_done(
+        futures, timeout: Optional[float] = None
+    ) -> None:
+        """Done-callback driven waiter for ``futures`` that completes cleanly
+        on BOTH ``FINISHED`` and ``CANCELLED`` (immune to CPython's
+        ``cancel_futures=True`` waiter hang when a queued work item is removed)."""
+        if not futures:
+            return
+        done_cond = threading.Condition()
+        rem_cnt = len(futures)
+
+        def _on_done(_f):
+            nonlocal rem_cnt
+            with done_cond:
+                rem_cnt -= 1
+                if rem_cnt <= 0:
+                    done_cond.notify_all()
+
+        for f in futures:
+            f.add_done_callback(_on_done)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        with done_cond:
+            while rem_cnt > 0:
+                if deadline is None:
+                    done_cond.wait()
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    done_cond.wait(timeout=rem)
+
     def _await_transfer_futures(self, futures) -> int:
         """Await a chunk's per-layer RDMA writes; return the first non-zero status.
         cancel() is a no-op for a running future, so with deferred release on we
         still drain the running ones before returning (no write may outlive this
-        call, which the drain-ack relies on). Off: original early-return."""
+        call, which the drain-ack relies on). Off: original early-return, with
+        outstanding futures tracked on the manager so teardown waits before
+        releasing transport resources (P1-3). Uses done callbacks so cancelled
+        queued futures wake immediately without hanging and never report success
+        (status 0) for a cancelled transfer (P1-1)."""
+        futures = list(futures)
+        if not futures:
+            return 0
+        track_fn = getattr(self, "_track_executor_future", None)
+        if callable(track_fn):
+            for f in futures:
+                track_fn(f)
+        else:
+            fut_lock = getattr(self, "_executor_futures_lock", None)
+            if fut_lock is None:
+                fut_lock = threading.Lock()
+                self._executor_futures_lock = fut_lock
+            active = getattr(self, "_active_executor_futures", None)
+            if active is None:
+                active = set()
+                self._active_executor_futures = active
+            for f in futures:
+                if not f.done():
+                    with fut_lock:
+                        active.add(f)
+
+                    def _on_done(done_fut, _lock=fut_lock, _active=active):
+                        with _lock:
+                            _active.discard(done_fut)
+
+                    f.add_done_callback(_on_done)
+                    if f.done():
+                        with fut_lock:
+                            active.discard(f)
+
+        done_cond = threading.Condition()
+        completed = []
+        cursor = 0
+        remaining = len(futures)
+        cancelled_any = False
+
+        def _on_complete(done_fut):
+            with done_cond:
+                completed.append(done_fut)
+                done_cond.notify()
+
+        for f in futures:
+            f.add_done_callback(_on_complete)
+
         ret = 0
-        for future in concurrent.futures.as_completed(futures):
-            try:
+        while remaining > 0:
+            with done_cond:
+                while cursor >= len(completed):
+                    done_cond.wait()
+                future = completed[cursor]
+                cursor += 1
+            remaining -= 1
+            catch = _CatchCancelled()
+            status = 0
+            with catch:
                 status = future.result()
-            except concurrent.futures.CancelledError:
+            if catch.cancelled:
+                cancelled_any = True
                 continue
             if status != 0 and ret == 0:
                 ret = status
@@ -1339,6 +2690,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f.cancel()
                 if not self.enable_deferred_decode_kv_release:
                     return ret
+        if ret == 0 and cancelled_any:
+            return -1
         return ret
 
     def send_kvcache(
@@ -1620,19 +2973,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         if self.enable_custom_mem_pool:
-            futures = [
-                executor.submit(process_layer, *layer_params)
-                for layer_params in layers_params
-            ]
-            futures.extend(
-                executor.submit(process_sliced_draft, [params])
-                for params in sliced_draft_params
+            guard = self._make_executor_drain_guard(
+                drain_on_exit=(
+                    pack_buffer is not None
+                    or bool(getattr(self, "enable_deferred_decode_kv_release", False))
+                )
             )
-            try:
-                return self._await_transfer_futures(futures)
-            finally:
-                if pack_buffer is not None:
-                    concurrent.futures.wait(futures)
+            with self._make_executor_drain_fallback(guard):
+                with guard:
+                    for layer_params in layers_params:
+                        self._submit_executor_task(
+                            executor,
+                            process_layer,
+                            *layer_params,
+                            _guard=guard,
+                        )
+                    for params in sliced_draft_params:
+                        self._submit_executor_task(
+                            executor,
+                            process_sliced_draft,
+                            [params],
+                            _guard=guard,
+                        )
+                    ret = self._await_transfer_futures(guard.futures)
+            return ret
 
         transfer_blocks = []
         for layer_params in layers_params:
@@ -1768,12 +3132,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id, src_addr_list, dst_addr_list, length_list
             )
 
-        futures = [
-            executor.submit(process_layer_tp_aware, src_layer_ptr, dst_layer_ptr)
-            for src_layer_ptr, dst_layer_ptr in layer_ptr_pairs
-        ]
-
-        return self._await_transfer_futures(futures)
+        guard = self._make_executor_drain_guard(
+            drain_on_exit=bool(
+                getattr(self, "enable_deferred_decode_kv_release", False)
+            )
+        )
+        with self._make_executor_drain_fallback(guard):
+            with guard:
+                for src_layer_ptr, dst_layer_ptr in layer_ptr_pairs:
+                    self._submit_executor_task(
+                        executor,
+                        process_layer_tp_aware,
+                        src_layer_ptr,
+                        dst_layer_ptr,
+                        _guard=guard,
+                    )
+                ret = self._await_transfer_futures(guard.futures)
+        return ret
 
     def send_aux(
         self,
@@ -2436,21 +3811,29 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "Using SWA state head-slice transfer for different attention TP sizes: "
             f"prefill={self.attn_tp_size}, decode={dst_attn_tp_size}."
         )
-        futures = [
-            executor.submit(
-                self._transfer_data,
-                req.mooncake_session_id,
-                list(
-                    zip(
-                        src_addrs.tolist(),
-                        dst_addrs.tolist(),
-                        [length] * src_addrs.size,
-                    )
-                ),
+        guard = self._make_executor_drain_guard(
+            drain_on_exit=bool(
+                getattr(self, "enable_deferred_decode_kv_release", False)
             )
-            for src_addrs, dst_addrs, length in blocks
-        ]
-        return self._await_transfer_futures(futures)
+        )
+        with self._make_executor_drain_fallback(guard):
+            with guard:
+                for src_addrs, dst_addrs, length in blocks:
+                    self._submit_executor_task(
+                        executor,
+                        self._transfer_data,
+                        req.mooncake_session_id,
+                        list(
+                            zip(
+                                src_addrs.tolist(),
+                                dst_addrs.tolist(),
+                                [length] * src_addrs.size,
+                            )
+                        ),
+                        _guard=guard,
+                    )
+                ret = self._await_transfer_futures(guard.futures)
+        return ret
 
     def _poison_unsettled_send(self, room: int) -> None:
         """Keep the drain ack from firing after a submitted transfer failed.
@@ -2470,6 +3853,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         worker_index=0,
     ):
         staging_strategy = None
+        health = self.transfer_health
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -2486,6 +3870,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if health is not None:
+                    health.busy_since[worker_index] = time.monotonic()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -2507,22 +3893,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
                 if kv_chunk.wait_event is not None:
-                    if (
-                        kv_chunk.room in self.request_status
-                        and self.check_status(kv_chunk.room) != KVPoll.Failed
-                    ):
+                    # One read: the scheduler thread may clear the room at any moment.
+                    room_status = self.request_status.get(kv_chunk.room)
+                    if room_status is not None and room_status != KVPoll.Failed:
                         kv_chunk.wait_event.synchronize()
                     kv_chunk.wait_event = None
                 if kv_chunk.indices_event is not None:
-                    kv_chunk.indices_event.synchronize()
-                    kv_chunk.indices_event = None
-                if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
+                    indices_event = kv_chunk.indices_event
+                    indices_event.synchronize()
+                    if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
+                        if hasattr(indices_event, "release"):
+                            kv_chunk.prefill_kv_indices = (
+                                kv_chunk.prefill_kv_indices.numpy().copy()
+                            )
+                            kv_chunk.indices_event = None
+                            indices_event.release()
+                        else:
+                            kv_chunk.prefill_kv_indices = (
+                                kv_chunk.prefill_kv_indices.numpy()
+                            )
+                            kv_chunk.indices_event = None
+                    else:
+                        kv_chunk.indices_event = None
+                        if hasattr(indices_event, "release"):
+                            indices_event.release()
+                elif isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
-                if (
-                    kv_chunk.room not in self.request_status
-                    or self.check_status(kv_chunk.room) == KVPoll.Failed
-                ):
+                room_status = self.request_status.get(kv_chunk.room)
+                if room_status is None or room_status == KVPoll.Failed:
                     logger.debug(
                         f"Skipping chunk for room {kv_chunk.room} because it has already failed or been aborted"
                     )
@@ -2605,19 +4004,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     req.dst_device_kv_indices[kv_chunk.index_slice]
                                 )
 
-                            # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
-                            # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
+                            # Decode registered fewer pages than prefill holds: the
+                            # two sides disagree on the prompt, so a truncated send
+                            # would hand decode the KV of a different prompt.
                             if len(chunked_dst_kv_indice) < len(
                                 kv_chunk.prefill_kv_indices
                             ):
-                                logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                failure_reason = (
+                                    f"Decode destination for room {kv_chunk.room} "
+                                    f"has {len(chunked_dst_kv_indice)} KV pages, "
+                                    "prefill sends "
+                                    f"{len(kv_chunk.prefill_kv_indices)}: prefill "
+                                    "and decode disagree on the prompt length"
                                 )
-                                kv_chunk.prefill_kv_indices = (
-                                    kv_chunk.prefill_kv_indices[
-                                        : len(chunked_dst_kv_indice)
-                                    ]
+                                logger.error(failure_reason)
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=failure_reason,
                                 )
+                                break
                             if chunked_dst_device_kv_indice is not None:
                                 chunked_dst_device_kv_indice = (
                                     chunked_dst_device_kv_indice[
@@ -2628,7 +4033,60 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
-                        if (
+                        coalesced_state_sent = False
+                        if self._can_coalesce_last_chunk(
+                            kv_chunk,
+                            target_rank_registration_info,
+                            is_dcp_transfer=is_dcp_transfer,
+                            skip_state=skip_state,
+                            dst_device_kv_indices=chunked_dst_device_kv_indice,
+                        ):
+                            ret, failure_reason, already_concluded = (
+                                self._send_coalesced_last_chunk(
+                                    req=req,
+                                    kv_chunk=kv_chunk,
+                                    target_rank_registration_info=target_rank_registration_info,
+                                    chunked_dst_kv_indice=chunked_dst_kv_indice,
+                                    skip_kv=skip_kv,
+                                )
+                            )
+                            if ret != 0:
+                                if not already_concluded:
+                                    self._poison_unsettled_send(kv_chunk.room)
+                                    if (
+                                        self.request_status.get(
+                                            kv_chunk.room, KVPoll.Failed
+                                        )
+                                        == KVPoll.Failed
+                                    ):
+                                        break
+                                    with self.session_lock:
+                                        self.session_failures[
+                                            req.mooncake_session_id
+                                        ] += 1
+                                        if (
+                                            self.session_failures[
+                                                req.mooncake_session_id
+                                            ]
+                                            >= 1
+                                        ):
+                                            self.failed_sessions.add(
+                                                req.mooncake_session_id
+                                            )
+                                            logger.error(
+                                                f"Session {req.mooncake_session_id} failed."
+                                            )
+                                    self.conclude_failure(
+                                        bootstrap_room=kv_chunk.room,
+                                        failure_reason=failure_reason
+                                        or (
+                                            f"Failed to send coalesced kv/state last chunk of {kv_chunk.room} to "
+                                            f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
+                                        ),
+                                    )
+                                break
+                            coalesced_state_sent = True
+                        elif (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
@@ -2734,7 +4192,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
-                            if kv_chunk.state_indices and not skip_state:
+                            if (
+                                kv_chunk.state_indices
+                                and not skip_state
+                                and not coalesced_state_sent
+                            ):
                                 state_rc = self.maybe_send_extra(
                                     req,
                                     kv_chunk.state_indices,
@@ -2829,13 +4291,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # chunk. A non-last Failed chunk keeps the room (more chunks may
                 # follow), not on the last chunk alone since an earlier deferred
                 # chunk may still need to transfer.
+                room_status = self.request_status.get(kv_chunk.room)
                 if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
-                    kv_chunk.room not in self.request_status
-                    or self.check_status(kv_chunk.room) == KVPoll.Success
-                    or (
-                        kv_chunk.is_last_chunk
-                        and self.check_status(kv_chunk.room) == KVPoll.Failed
-                    )
+                    room_status is None
+                    or room_status == KVPoll.Success
+                    or (kv_chunk.is_last_chunk and room_status == KVPoll.Failed)
                 ):
                     if kv_chunk.room in self.transfer_infos:
                         self.transfer_infos.pop(kv_chunk.room)
@@ -2856,9 +4316,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
                 if kv_chunk is not None:
                     self.poison_deferred_ack_room(kv_chunk.room)
+                if health is not None:
+                    # The scheduler fails on this (check_transfer_health) rather
+                    # than let this worker's queue shard hang its rooms forever.
+                    health.error = f"worker {worker_index}: {e}"
                 raise RuntimeError(
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
+            finally:
+                if kv_chunk is not None:
+                    indices_event = kv_chunk.indices_event
+                    if indices_event is not None:
+                        kv_chunk.indices_event = None
+                        if hasattr(indices_event, "release"):
+                            indices_event.release()
+                if health is not None:
+                    health.busy_since.pop(worker_index, None)
+
+    def check_transfer_health(self) -> None:
+        if self.transfer_health is not None:
+            self.transfer_health.check()
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
@@ -2941,78 +4418,64 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
-                room = waiting_req_bytes[0].decode("ascii")
-                # Staging: decode reports consumption watermark back to prefill
-                if room == "WATERMARK":
-                    handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
-                    continue
-                # Staging: decode replies with allocated staging offset
-                if room == "STAGING_RSP":
-                    handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
-                    continue
-                if self._handle_abort_notification(waiting_req_bytes):
-                    continue
-                mooncake_session_id = waiting_req_bytes[3].decode("ascii")
-                if room == "None":
-                    decode_kv_args = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
-                        decode_kv_args.dst_dcp_size,
-                        decode_kv_args.dst_dcp_rank,
-                    )
-                    if decode_kv_args.requires_dcp_relayout:
-                        num_entries = len(self.kv_args.kv_item_lens)
-                        num_draft = self.kv_args.num_draft_entries
-                        dst_item_lens: List[Optional[int]] = [
-                            decode_kv_args.dst_kv_item_len
-                        ] * (num_entries - num_draft) + [None] * num_draft
-                        decode_kv_args.dcp_token_item_lens = (
-                            self.prepare_dcp_token_item_lens(
-                                dst_item_lens,
-                                decode_kv_args.dst_dcp_size,
-                            )
-                        )
-                        self._init_dcp_pack_buffers_once(
-                            decode_kv_args.dst_dcp_size, include_draft=True
-                        )
-                    layout_mismatch = self._publish_peer_registration(
-                        mooncake_session_id, decode_kv_args
-                    )
-                    if layout_mismatch is not None:
-                        logger.error(
-                            "Rejecting state transfers to decode session %s: %s",
-                            mooncake_session_id,
-                            layout_mismatch,
-                        )
-                    else:
-                        logger.debug(
-                            f"Register KVArgs from {mooncake_session_id} successfully"
-                        )
-                    continue
-                else:
-                    required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
-                    room = int(room)
-                    if room not in self.transfer_infos:
-                        self.transfer_infos[room] = {}
-
-                    self.transfer_infos[room][mooncake_session_id] = (
-                        TransferInfo.from_zmq(waiting_req_bytes)
-                    )
-                    # NOTE: after bootstrapping we can mark the req as waiting for input
-                    if len(self.transfer_infos[room]) == required_dst_info_num:
-                        self.resolve_kv_replica_factor(self.transfer_infos[room])
-                        self.req_to_decode_prefix_len[room] = next(
-                            (
-                                info.decode_prefix_len
-                                for info in self.transfer_infos[room].values()
-                                if info.decode_prefix_len is not None
-                            ),
-                            0,
-                        )
-                        self.update_status(room, KVPoll.WaitingForInput)
+                try:
+                    self._handle_decode_message(waiting_req_bytes)
+                except Exception:
+                    # One bad message must not stop this rank's control plane.
+                    logger.exception("Dropped a malformed or failing decode message")
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
         self._worker_threads.append(t)
+
+    def _handle_decode_message(self, waiting_req_bytes: List[bytes]) -> None:
+        room = waiting_req_bytes[0].decode("ascii")
+        # Staging: decode reports consumption watermark back to prefill
+        if room == "WATERMARK":
+            handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
+            return
+        # Staging: decode replies with allocated staging offset
+        if room == "STAGING_RSP":
+            handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
+            return
+        if self._handle_abort_notification(waiting_req_bytes):
+            return
+        mooncake_session_id = waiting_req_bytes[3].decode("ascii")
+        if room == "None":
+            decode_kv_args = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+            decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
+                decode_kv_args.dst_dcp_size,
+                decode_kv_args.dst_dcp_rank,
+            )
+            if decode_kv_args.requires_dcp_relayout:
+                num_entries = len(self.kv_args.kv_item_lens)
+                num_draft = self.kv_args.num_draft_entries
+                dst_item_lens: List[Optional[int]] = [
+                    decode_kv_args.dst_kv_item_len
+                ] * (num_entries - num_draft) + [None] * num_draft
+                decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
+                    dst_item_lens,
+                    decode_kv_args.dst_dcp_size,
+                )
+                self._init_dcp_pack_buffers_once(
+                    decode_kv_args.dst_dcp_size, include_draft=True
+                )
+            layout_mismatch = self._publish_peer_registration(
+                mooncake_session_id, decode_kv_args
+            )
+            if layout_mismatch is not None:
+                logger.error(
+                    "Rejecting state transfers to decode session %s: %s",
+                    mooncake_session_id,
+                    layout_mismatch,
+                )
+            else:
+                logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
+            return
+        self._accept_decode_registration(
+            peer_key=mooncake_session_id,
+            transfer_info=TransferInfo.from_zmq(waiting_req_bytes),
+        )
 
     def start_decode_thread(self):
         recv = self._make_worker_recv(self.server_socket)
@@ -3022,38 +4485,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 msg = recv()
                 if msg is None:
                     continue
-                if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
-                    self._handle_aux_data(msg)
-                    continue
-
-                # Staging: prefill notifies a chunk written to staging buffer
-                if self.handle_chunk_ready(msg):
-                    continue
-
-                # Staging: prefill pre-requests staging allocation before forward
-                if msg[0] == b"STAGING_REQ":
-                    self._handle_staging_req(msg)
-                    continue
-
-                if self.handle_abort_ack_message(msg):
-                    continue
-
-                parsed = self.parse_kv_status_message(msg)
-                if parsed is None:
-                    continue
-                room, status, prefill_rank, reason = parsed
-                self.apply_prefill_status(
-                    bootstrap_room=room,
-                    status=status,
-                    prefill_rank=prefill_rank,
-                    failure_reason=reason,
-                )
+                try:
+                    self._handle_prefill_message(msg)
+                except Exception:
+                    # One bad message must not stop this rank's control plane.
+                    logger.exception("Dropped a malformed or failing prefill message")
 
         t = threading.Thread(target=decode_thread, daemon=True)
         t.start()
         self._worker_threads.append(t)
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
+
+    def _handle_prefill_message(self, msg: List[bytes]) -> None:
+        if msg[0] == MooncakeKVManager.AUX_DATA_HEADER:
+            self._handle_aux_data(msg)
+            return
+
+        # Staging: prefill notifies a chunk written to staging buffer
+        if self.handle_chunk_ready(msg):
+            return
+
+        # Staging: prefill pre-requests staging allocation before forward
+        if msg[0] == b"STAGING_REQ":
+            self._handle_staging_req(msg)
+            return
+
+        if self.handle_abort_ack_message(msg):
+            return
+
+        parsed = self.parse_kv_status_message(msg)
+        if parsed is None:
+            return
+        room, status, prefill_rank, reason = parsed
+        self.apply_prefill_status(
+            bootstrap_room=room,
+            status=status,
+            prefill_rank=prefill_rank,
+            failure_reason=reason,
+        )
 
     def add_transfer_request(
         self,
@@ -3071,6 +4541,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
+
+        if getattr(self, "_stopped", False):
+            return
 
         if (
             bootstrap_room not in self.request_status
@@ -3288,6 +4761,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
 
+    def poll(self) -> KVPoll:
+        self.kv_mgr.check_transfer_health()
+        return super().poll()
+
+    def poll_pp_consensus(self) -> KVPoll:
+        self.kv_mgr.check_transfer_health()
+        return super().poll_pp_consensus()
+
+    def abort(self):
+        was_failed = self.conclude_state == KVPoll.Failed
+        super().abort()
+        if not was_failed and self.conclude_state == KVPoll.Failed:
+            # Tell decode now; the aborted room never sends its last chunk, so
+            # decode would otherwise wait for its own timeout.
+            self.kv_mgr.conclude_failure(
+                bootstrap_room=self.bootstrap_room,
+                failure_reason="Aborted by prefill scheduler",
+            )
+
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
         self,
@@ -3296,6 +4788,7 @@ class MooncakeKVSender(CommonKVSender):
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
     ):
+        self.kv_mgr.check_transfer_health()
         super().send(
             kv_indices=kv_indices,
             state_indices=state_indices,
@@ -3305,8 +4798,128 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def __init__(
+        self,
+        mgr: CommonKVManager,
+        bootstrap_addr: str,
+        bootstrap_room: Optional[int] = None,
+    ):
+        super().__init__(mgr, bootstrap_addr, bootstrap_room=bootstrap_room)
+        self.publish_monotonic_time: Optional[float] = None
+        self.publish_wall_time: Optional[float] = None
+        self.prefill_boot_epoch: Optional[str] = None
+        self.prefill_session_identity: Tuple[Tuple[str, int], ...] = ()
+        self.rdma_fence_generation: int = int(
+            getattr(mgr, "rdma_fence_generation", 0)
+        )
+
+    def _get_bootstrap_info_from_server(
+        self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
+    ):
+        """Fetch bootstrap info and capture the peer's boot epoch header."""
+        try:
+            url = (
+                f"http://{self.bootstrap_addr}/route?"
+                f"prefill_dp_rank={prefill_dp_rank}&prefill_cp_rank={prefill_cp_rank}"
+                f"&target_tp_rank={target_tp_rank}&target_pp_rank={target_pp_rank}"
+            )
+            response = _get_bootstrap_session(self.bootstrap_addr).get(url, timeout=5)
+            if response.status_code == 200:
+                bootstrap_info = response.json()
+                bootstrap_info["pp_rank"] = int(target_pp_rank)
+                boot_epoch = response.headers.get(_PREFILL_BOOT_EPOCH_HEADER)
+                if boot_epoch:
+                    bootstrap_info["boot_epoch"] = boot_epoch
+                    record_epoch = getattr(
+                        self.kv_mgr, "_record_prefill_boot_epoch", None
+                    )
+                    if callable(record_epoch):
+                        record_epoch(self.bootstrap_addr, boot_epoch)
+                return bootstrap_info
+            logger.error(
+                f"Failed to get prefill server info: {response.status_code}, {response.text}"
+            )
+            return None
+        except Exception as e:
+            logger.error(f"Error fetching prefill info from bootstrap: {e}")
+            return None
+
+    def send_metadata(
+        self,
+        kv_indices: npt.NDArray[np.int32],
+        aux_index: Optional[int] = None,
+        state_indices: Optional[List] = None,
+        decode_prefix_len: Optional[int] = None,
+        destination: KVTransferDestination = KVTransferDestination.DEVICE,
+        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+    ):
+        if (
+            self.bootstrap_infos is not None
+            and destination == KVTransferDestination.DEVICE
+        ):
+            # Record publication time, peer identity, and local RDMA fence
+            # generation BEFORE sending the first destination metadata message
+            # so even a partial send never leaves init_time unset.
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            self.publish_monotonic_time = now_mono
+            self.publish_wall_time = now_wall
+            if self.init_time is None or self.init_time <= 0.0:
+                self.init_time = now_wall
+            self.rdma_fence_generation = int(
+                getattr(self.kv_mgr, "rdma_fence_generation", 0)
+            )
+            boot_epoch = None
+            endpoints: List[Tuple[str, int]] = []
+            for info in self.bootstrap_infos:
+                if not isinstance(info, dict):
+                    continue
+                if boot_epoch is None and info.get("boot_epoch"):
+                    boot_epoch = str(info["boot_epoch"])
+                rank_ip = info.get("rank_ip")
+                rank_port = info.get("rank_port")
+                if rank_ip is not None and rank_port is not None:
+                    endpoints.append((str(rank_ip), int(rank_port)))
+            if boot_epoch is None:
+                get_epoch = getattr(self.kv_mgr, "get_prefill_boot_epoch", None)
+                if callable(get_epoch):
+                    boot_epoch = get_epoch(self.bootstrap_addr)
+            self.prefill_boot_epoch = boot_epoch
+            self.prefill_session_identity = tuple(endpoints)
+
+        return super().send_metadata(
+            kv_indices=kv_indices,
+            aux_index=aux_index,
+            state_indices=state_indices,
+            decode_prefix_len=decode_prefix_len,
+            destination=destination,
+            device_kv_indices=device_kv_indices,
+        )
+
+    def fence_rdma_destinations(self) -> bool:
+        """Fence remote RDMA destination access for this receiver's peer."""
+        fence_fn = getattr(self.kv_mgr, "fence_rdma_destinations", None)
+        if not callable(fence_fn):
+            return False
+        return bool(
+            fence_fn(
+                bootstrap_addr=self.bootstrap_addr,
+                session_endpoints=self.prefill_session_identity,
+            )
+        )
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
-    pass
+    def __init__(self, host: str, port: int):
+        self.boot_epoch: str = uuid.uuid4().hex
+        super().__init__(host, port)
+
+    async def _handle_health_check(self, request):
+        resp = await super()._handle_health_check(request)
+        resp.headers[_PREFILL_BOOT_EPOCH_HEADER] = self.boot_epoch
+        return resp
+
+    async def _handle_route_get(self, request):
+        resp = await super()._handle_route_get(request)
+        resp.headers[_PREFILL_BOOT_EPOCH_HEADER] = self.boot_epoch
+        return resp

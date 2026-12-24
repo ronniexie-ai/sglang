@@ -2696,6 +2696,7 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    use_fast_ipc: bool = False,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
@@ -2713,6 +2714,30 @@ def broadcast_pyobj(
         if len(data) == 0:
             tensor_size = torch.tensor([0], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
+        elif use_fast_ipc:
+            buf = io.BytesIO()
+            pickle.dump(data, buf, protocol=pickle.HIGHEST_PROTOCOL)
+            mv = buf.getbuffer()
+            size = len(mv)
+            tensor_data = None
+            try:
+                tensor_data = torch.frombuffer(mv, dtype=torch.uint8)
+                if device.type != "cpu":
+                    tensor_data = tensor_data.to(device)
+                tensor_size = torch.tensor([size], dtype=torch.long, device=device)
+
+                dist.broadcast(tensor_size, src=src, group=dist_group)
+                dist.broadcast(tensor_data, src=src, group=dist_group)
+            finally:
+                # Release tensor buffer export before closing BytesIO view.
+                # If dist.broadcast raised, its traceback frame may still hold
+                # tensor_data until unwound; never shadow the primary exception.
+                tensor_data = None
+                mv.release()
+                try:
+                    buf.close()
+                except BufferError:
+                    pass
         else:
             serialized_data = pickle.dumps(data)
             size = len(serialized_data)
@@ -2735,6 +2760,11 @@ def broadcast_pyobj(
 
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
+
+        if use_fast_ipc:
+            raw_cpu = tensor_data.cpu() if device.type != "cpu" else tensor_data
+            data = pickle.loads(memoryview(raw_cpu.numpy()))
+            return data
 
         serialized_data = bytes(tensor_data.cpu().numpy())
         data = pickle.loads(serialized_data)
@@ -4165,7 +4195,7 @@ def require_mlp_sync():
 
 
 def get_cuda_graph_batch_size_alignment(
-    *, gathered_buffer_required: Optional[bool] = None
+    *, gathered_buffer_required: Optional[bool] = None, cp_aligned: bool = True
 ) -> int:
     if gathered_buffer_required is None:
         gathered_buffer_required = require_gathered_buffer()
@@ -4175,7 +4205,7 @@ def get_cuda_graph_batch_size_alignment(
     if gathered_buffer_required:
         alignment *= get_parallel().attn_tp_size
     # TODO: unverified on NVIDIA; drop the gate once validated on CUDA.
-    if not is_hip() and alignment % get_parallel().attn_cp_size != 0:
+    if cp_aligned and not is_hip() and alignment % get_parallel().attn_cp_size != 0:
         alignment *= get_parallel().attn_cp_size
     return alignment
 

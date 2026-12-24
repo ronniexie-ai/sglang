@@ -57,7 +57,9 @@ from sglang.srt.layers.attention.graph_variants import (
 from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    h200_d1_dp8_pad_mask_enabled,
     set_dp_buffer_len,
+    set_dp_valid_num_tokens_gpu,
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -263,6 +265,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
     _target_metadata_glue = False
+    _padded_glue = False
     _metadata_prep_fork: Optional[tuple] = None
     _metadata_prep_fork_resolved = False
     _early_verify_metadata = None
@@ -507,6 +510,38 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.buffers.share_buffers(
             exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
         )
+        self._dp_valid_num_tokens_gpu: Optional[torch.Tensor] = None
+        # Recyclable per-runner host staging pool for async H2D updates to
+        # _dp_valid_num_tokens_gpu (fixes overlap-scheduler overwrite race):
+        # each entry is [pinned_cpu_tensor, Optional[cuda_event], in_flight].
+        self._dp_valid_num_tokens_slots: list[list] = []
+        self._dp_valid_num_tokens_max_slots: int = 8
+        self._dp_valid_num_tokens_pin_memory: bool = False
+        if self._should_enable_d1_dp8_pad_mask():
+            from sglang.srt.utils.common import is_pin_memory_available
+
+            self._dp_valid_num_tokens_gpu = torch.zeros(
+                (self.num_dp_ranks,), dtype=torch.int32, device=self.device
+            )
+            self._dp_valid_num_tokens_pin_memory = is_pin_memory_available(
+                self.device
+            )
+            # Pre-allocate 2 slots so steady-state 2-deep overlap scheduling
+            # performs zero allocations and zero host waits.
+            for _ in range(2):
+                self._dp_valid_num_tokens_slots.append(
+                    self._alloc_dp_valid_staging_slot()
+                )
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "[W72-D1-PADMASK] Enabled TP==DP/EP1 CUDA-graph padded-row MoE -1 masking "
+                    "(SGLANG_OPT_H200_D1_DP8_PAD_MASK=1, draft=%s, dp_size=%d, req_width=%d, "
+                    "staging_max_slots=%d).",
+                    self.model_runner.is_draft_worker,
+                    self.num_dp_ranks,
+                    self.captured_req_width,
+                    self._dp_valid_num_tokens_max_slots,
+                )
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -573,6 +608,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._metadata_glue = MetadataGlueGraph(self.device)
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        self._padded_glue = (
+            envs.SGLANG_OPT_H200_PADDED_METADATA_GLUE.get()
+            and (self._draft_metadata_glue or self._target_metadata_glue)
+            and not self.ragged_verify_mode
+        )
+        if self._padded_glue:
+            logger.info(
+                "[W9-PR47676] Padded metadata glue enabled "
+                "(SGLANG_OPT_H200_PADDED_METADATA_GLUE=1, draft=%s, target=%s).",
+                self._draft_metadata_glue,
+                self._target_metadata_glue,
+            )
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
@@ -1422,6 +1469,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         forward_batch.dp_padding_mode.is_max_len(),
                         forward_batch.global_num_tokens_cpu,
                     )
+                    if self._dp_valid_num_tokens_gpu is not None:
+                        set_dp_valid_num_tokens_gpu(self._dp_valid_num_tokens_gpu)
                     set_is_extend_in_batch(False)
 
                     kwargs = {}
@@ -1490,18 +1539,128 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     "on_after_cuda_graph_warmup",
                     None,
                 )
-                maybe_flashinfer_autotune_speculative_draft(
-                    self,
-                    run_once,
-                    post_warmup_hook=post_warmup_hook,
-                    run_lm_head=True,
-                )
-                self.backend.capture_one(
-                    shape_key,
-                    run_once,
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
-                )
+                if self._dp_valid_num_tokens_gpu is not None:
+                    # Keep all rows active during warmup/capture so kernels and
+                    # Humming aligners see full bucket capacity.
+                    self._dp_valid_num_tokens_gpu.fill_(num_tokens)
+                try:
+                    maybe_flashinfer_autotune_speculative_draft(
+                        self,
+                        run_once,
+                        post_warmup_hook=post_warmup_hook,
+                        run_lm_head=True,
+                    )
+                    self.backend.capture_one(
+                        shape_key,
+                        run_once,
+                        capture_inputs=None,
+                        post_warmup_hook=post_warmup_hook,
+                    )
+                finally:
+                    if self._dp_valid_num_tokens_gpu is not None:
+                        set_dp_valid_num_tokens_gpu(None)
+
+    def _should_enable_d1_dp8_pad_mask(self) -> bool:
+        """Gate for TP==DP>1, EP==1, non-TBO, non-PDMux Humming pad-row -1 masking."""
+        if not h200_d1_dp8_pad_mask_enabled():
+            return False
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        parallel = get_parallel()
+        return (
+            self.require_mlp_tp_gather
+            and not self.enable_two_batch_overlap
+            and not self.enable_pdmux
+            and self.num_dp_ranks > 1
+            and parallel.attn_dp_size == self.num_dp_ranks
+            and parallel.attn_tp_size == 1
+            and parallel.tp_size == self.num_dp_ranks
+            and parallel.moe_ep_size == 1
+            and get_moe_runner_backend().is_humming()
+            and not get_exec().features.enable_return_routed_experts
+            and get_exec().moe.expert_distribution_recorder_mode is None
+            and not get_exec().moe.enable_eplb
+        )
+
+    def _alloc_dp_valid_staging_slot(self) -> list:
+        cpu_buf = torch.zeros(
+            (self.num_dp_ranks,),
+            dtype=torch.int32,
+            pin_memory=self._dp_valid_num_tokens_pin_memory,
+        )
+        done_event = (
+            torch.cuda.Event(enable_timing=False)
+            if self._dp_valid_num_tokens_gpu is not None
+            and self._dp_valid_num_tokens_gpu.is_cuda
+            else None
+        )
+        return [cpu_buf, done_event, False]
+
+    def _acquire_dp_valid_staging_slot(self) -> list:
+        """Return an idle/DMA-completed host staging slot without mutating in-flight H2D sources."""
+        # FIFO scan: prefer an idle slot or one whose recorded H2D event has completed.
+        for idx, slot in enumerate(self._dp_valid_num_tokens_slots):
+            done_event = slot[1]
+            in_flight = slot[2]
+            if not in_flight or done_event is None or done_event.query():
+                slot = self._dp_valid_num_tokens_slots.pop(idx)
+                slot[2] = False
+                return slot
+        # All existing slots are still in-flight on GPU DMA: allocate a fresh slot
+        # up to max_slots (zero host sync on bursty overlap scheduling).
+        if len(self._dp_valid_num_tokens_slots) < self._dp_valid_num_tokens_max_slots:
+            return self._alloc_dp_valid_staging_slot()
+        # Pool saturated: wait for the oldest in-flight H2D DMA event before reusing
+        # its pinned host tensor (guarantees zero source overwrite).
+        slot = self._dp_valid_num_tokens_slots.pop(0)
+        done_event = slot[1]
+        if done_event is not None:
+            done_event.synchronize()
+        slot[2] = False
+        return slot
+
+    def _update_dp_valid_num_tokens(
+        self,
+        forward_batch: ForwardBatch,
+        padded_num_tokens: int,
+        *,
+        is_ragged: bool,
+    ) -> None:
+        if self._dp_valid_num_tokens_gpu is None:
+            return
+        counts = (
+            None if is_ragged else forward_batch.original_global_num_tokens_cpu
+        )
+        width = int(self.captured_req_width)
+        valid: Optional[list[int]] = None
+        if counts is not None and len(counts) == self.num_dp_ranks and width > 0:
+            raw = [int(c) for c in counts]
+            if all(c >= 0 for c in raw):
+                clamped = [min(c * width, padded_num_tokens) for c in raw]
+                # Guarantee at least one active token across the DP group so
+                # Humming's scheduler never observes num_tokens_padded == 0.
+                if sum(clamped) > 0:
+                    valid = clamped
+        if valid is None:
+            valid = [padded_num_tokens] * self.num_dp_ranks
+        slot = self._acquire_dp_valid_staging_slot()
+        cpu_buf, done_event, _ = slot
+        for i, v in enumerate(valid):
+            cpu_buf[i] = v
+        # Device destination address stays stable across all CUDA Graph replays;
+        # stream ordering guarantees H2D(A) -> Graph(A) -> H2D(B) -> Graph(B),
+        # while per-slot DMA completion events guarantee CPU never overwrites
+        # cpu_buf_A before H2D(A) finishes reading it.
+        self._dp_valid_num_tokens_gpu.copy_(cpu_buf, non_blocking=True)
+        if done_event is not None:
+            stream = torch.cuda.current_stream(
+                self._dp_valid_num_tokens_gpu.device
+            )
+            done_event.record(stream)
+            slot[2] = True
+        else:
+            slot[2] = False
+        self._dp_valid_num_tokens_slots.append(slot)
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
@@ -1564,6 +1723,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
+            self._update_dp_valid_num_tokens(
+                forward_batch,
+                self.bs * self.captured_req_width,
+                is_ragged=is_ragged,
+            )
             self._copy_replay_inputs(forward_batch)
             if (
                 pp_proxy_tensors is not None
@@ -1665,6 +1829,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
+        self._update_dp_valid_num_tokens(
+            forward_batch, padded_num_tokens, is_ragged=is_ragged
+        )
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,
@@ -1743,7 +1910,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_route = (
             self._metadata_glue is not None
             and not self._metadata_glue.disabled
-            and raw_bs == bs
+            and (
+                raw_bs == bs
+                or (
+                    self._padded_glue
+                    and 0 < raw_bs < bs
+                    and not forward_batch.forward_mode.is_idle()
+                )
+            )
             and not self.enable_two_batch_overlap
             and not self.enable_pdmux
             and self.model_runner.lora_manager is None
@@ -1802,7 +1976,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 cast(ForwardBatch, fb_view)
             )
         if glue_key is not None:
-            self._glue_draft_inputs(fb_view)
+            self._glue_draft_inputs(fb_view, num_tokens)
             with self._prep_attention_variant(attention_variant):
                 self._metadata_glue.run(attn_backend, fb_view, glue_key)
         else:
@@ -1964,13 +2138,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 glue.eager,
             )
 
-    def _glue_draft_inputs(self, fb_view) -> None:
+    def _glue_draft_inputs(
+        self, fb_view, num_tokens: Optional[int] = None
+    ) -> None:
         """The draft glue graph reads its inputs by address: out_cache_loc from the
-        registry slot fill_from just wrote, not the step's own (fresh) tensor."""
+        registry slot fill_from just wrote, not the step's own (fresh) tensor. A
+        padded replay reads the whole padded slot (fill_from zeroed its tail)."""
         if (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and fb_view.out_cache_loc is not None:
-            n = fb_view.out_cache_loc.shape[0]
+            if self._padded_glue and num_tokens is not None:
+                n = num_tokens
+                raw_n = fb_view.out_cache_loc.shape[0]
+                assert raw_n <= n <= self.buffers.out_cache_loc.shape[0], (
+                    f"padded glue num_tokens={n} out of range "
+                    f"[{raw_n}, {self.buffers.out_cache_loc.shape[0]}]"
+                )
+            else:
+                n = fb_view.out_cache_loc.shape[0]
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:n]
 
     def _ragged_graph_num_tokens(self, total_verify_tokens: int) -> int:

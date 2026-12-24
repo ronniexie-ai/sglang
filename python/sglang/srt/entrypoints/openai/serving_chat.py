@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import time
 import uuid
 from collections import OrderedDict
@@ -148,7 +149,95 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+_DEEPSEEK_IMAGE_PLACEHOLDER_TOKEN = "<｜deepseek_image｜>"
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+
+_BOOL_TRUE_STRINGS = frozenset({"true", "1", "yes", "on"})
+_BOOL_FALSE_STRINGS = frozenset({"false", "0", "no", "off"})
+_THINKING_MODE_TRUE = frozenset({"thinking", "enabled"})
+_THINKING_MODE_FALSE = frozenset({"chat", "disabled"})
+
+
+def _parse_strict_bool(value: Any, field_name: str) -> bool:
+    """Parse a boolean strictly so strings like 'false' or '0' are never truthy."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _BOOL_TRUE_STRINGS:
+            return True
+        if lowered in _BOOL_FALSE_STRINGS:
+            return False
+    raise ValueError(f"Invalid boolean value for {field_name!r}: {value!r}.")
+
+
+def _parse_thinking_mode(value: Any) -> bool:
+    """Parse chat_template_kwargs['thinking_mode'] into a boolean thinking flag."""
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _THINKING_MODE_TRUE:
+            return True
+        if normalized in _THINKING_MODE_FALSE:
+            return False
+    raise ValueError(
+        f"Invalid thinking_mode: {value!r}. Expected 'chat' or 'thinking'."
+    )
+
+
+def _has_json_response_format(request: ChatCompletionRequest) -> bool:
+    rf = getattr(request, "response_format", None)
+    return rf is not None and getattr(rf, "type", None) in (
+        "json_object",
+        "json_schema",
+    )
+
+
+def _resolve_thinking_flag(
+    request: ChatCompletionRequest, *, default_thinking: bool
+) -> bool:
+    """Resolve and validate thinking controls from request and chat_template_kwargs."""
+    ctk = request.chat_template_kwargs
+    if ctk is not None and not isinstance(ctk, dict):
+        raise ValueError("chat_template_kwargs must be a JSON object.")
+
+    parsed_thinking: Optional[bool] = None
+    parsed_thinking_mode: Optional[bool] = None
+    parsed_enable_thinking: Optional[bool] = None
+    if ctk:
+        if "thinking" in ctk and ctk["thinking"] is not None:
+            parsed_thinking = _parse_strict_bool(ctk["thinking"], "thinking")
+        if "thinking_mode" in ctk and ctk["thinking_mode"] is not None:
+            parsed_thinking_mode = _parse_thinking_mode(ctk["thinking_mode"])
+        if "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+            parsed_enable_thinking = _parse_strict_bool(
+                ctk["enable_thinking"], "enable_thinking"
+            )
+
+    if parsed_thinking is not None:
+        return parsed_thinking
+    if parsed_thinking_mode is not None:
+        return parsed_thinking_mode
+    if parsed_enable_thinking is not None:
+        return parsed_enable_thinking
+
+    if request.thinking is not None:
+        if isinstance(request.thinking, bool):
+            return request.thinking
+        if isinstance(request.thinking, dict) and "type" in request.thinking:
+            t_type = request.thinking["type"]
+            if t_type == "disabled":
+                return False
+            if t_type in ("enabled", "adaptive"):
+                return True
+            raise ValueError(
+                f"Invalid thinking.type: {t_type!r}. "
+                "Expected 'enabled', 'disabled', or 'adaptive'."
+            )
+        raise ValueError(f"Invalid thinking configuration: {request.thinking!r}.")
+
+    return bool(default_thinking)
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -380,6 +469,8 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
 
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
+
+    _enforce_model_validation: bool = True
 
     _default_sampling_params_logged = False
     _KIMI_K3_GENERATION_STUB_TOKENS = 3
@@ -1105,6 +1196,31 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
+        pd_error = request.validate_pd_routing_fields()
+        if pd_error:
+            return pd_error
+
+        if request.n is None or isinstance(request.n, bool) or request.n <= 0:
+            return f"n must be a positive integer, got {request.n}."
+
+        if request.temperature is not None and (
+            isinstance(request.temperature, bool)
+            or not math.isfinite(request.temperature)
+            or request.temperature < 0.0
+            or request.temperature > 2.0
+        ):
+            return (
+                f"temperature must be between 0.0 and 2.0, got {request.temperature}."
+            )
+
+        if request.top_p is not None and (
+            isinstance(request.top_p, bool)
+            or not math.isfinite(request.top_p)
+            or request.top_p <= 0.0
+            or request.top_p > 1.0
+        ):
+            return f"top_p must be in (0.0, 1.0], got {request.top_p}."
+
         if (
             request.chat_template_kwargs
             and "chat_template" in request.chat_template_kwargs
@@ -1114,6 +1230,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 "Request-supplied chat_template is not allowed. Start the server "
                 "with --trust-request-chat-template to permit it."
             )
+
+        if not self.is_minimax_m3:
+            try:
+                self._thinking_requested(request)
+            except ValueError as e:
+                return str(e)
 
         if request.return_sampling_mask and not request.return_meta_info:
             return "return_sampling_mask requires return_meta_info=true."
@@ -1177,10 +1299,30 @@ class OpenAIServingChat(OpenAIServingBase):
                     "or contains a cycle."
                 )
 
-        max_output_tokens = request.max_completion_tokens or request.max_tokens
-        server_context_length = get_model().context_length
+        if request.max_tokens is not None and (
+            isinstance(request.max_tokens, bool) or request.max_tokens <= 0
+        ):
+            return f"max_tokens must be greater than 0, got {request.max_tokens}."
+
+        if request.max_completion_tokens is not None and (
+            isinstance(request.max_completion_tokens, bool)
+            or request.max_completion_tokens <= 0
+        ):
+            return (
+                "max_completion_tokens must be greater than 0, got "
+                f"{request.max_completion_tokens}."
+            )
+
+        max_output_tokens = (
+            request.max_completion_tokens
+            if request.max_completion_tokens is not None
+            else request.max_tokens
+        )
+        server_context_length = get_model().context_length or getattr(
+            self.tokenizer_manager, "context_len", None
+        )
         if (
-            max_output_tokens
+            max_output_tokens is not None
             and server_context_length
             and max_output_tokens > server_context_length
         ) and not get_serving().allow_auto_truncate:
@@ -1197,7 +1339,44 @@ class OpenAIServingChat(OpenAIServingBase):
         return None
 
     def _validate_media_content(self, request: ChatCompletionRequest) -> str | None:
-        if self.tokenizer_manager.model_config.is_multimodal:
+        model_config = self.tokenizer_manager.model_config
+        is_lm_only = bool(getattr(model_config, "is_lm_only", False))
+        has_image_understanding = bool(
+            getattr(
+                model_config,
+                "is_image_understandable_model",
+                model_config.is_multimodal,
+            )
+        ) and not is_lm_only
+
+        if not has_image_understanding:
+            for message in request.messages:
+                content = getattr(message, "content", None)
+                if (
+                    isinstance(content, str)
+                    and _DEEPSEEK_IMAGE_PLACEHOLDER_TOKEN in content
+                ):
+                    return (
+                        "Model does not support image input; image placeholder token "
+                        f"'{_DEEPSEEK_IMAGE_PLACEHOLDER_TOKEN}' is not allowed in text."
+                    )
+                if isinstance(content, list):
+                    for part in content:
+                        text_val = (
+                            part.get("text")
+                            if isinstance(part, dict)
+                            else getattr(part, "text", None)
+                        )
+                        if (
+                            isinstance(text_val, str)
+                            and _DEEPSEEK_IMAGE_PLACEHOLDER_TOKEN in text_val
+                        ):
+                            return (
+                                "Model does not support image input; image placeholder token "
+                                f"'{_DEEPSEEK_IMAGE_PLACEHOLDER_TOKEN}' is not allowed in text."
+                            )
+
+        if model_config.is_multimodal and not is_lm_only:
             return None
 
         media_type = next(
@@ -1851,7 +2030,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 parallel_tool_calls=request.parallel_tool_calls,
                 thinking_mode=True
                 if enable_thinking is None
-                else bool(enable_thinking),
+                else _parse_strict_bool(enable_thinking, "enable_thinking"),
             )
 
         # Apply chat template and its stop strings
@@ -2426,6 +2605,12 @@ class OpenAIServingChat(OpenAIServingBase):
             first_chunk = await generator.__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))
+        except StopAsyncIteration:
+            return self.create_error_response(
+                "Generation stream ended before producing output.",
+                err_type="RequestCancelledError",
+                status_code=400,
+            )
 
         async def prepend_first_chunk():
             yield first_chunk
@@ -2817,6 +3002,12 @@ class OpenAIServingChat(OpenAIServingBase):
             ).__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))
+        except StopAsyncIteration:
+            return self.create_error_response(
+                "Generation ended before producing output.",
+                err_type="RequestCancelledError",
+                status_code=400,
+            )
 
         if not isinstance(ret, list):
             ret = [ret]
@@ -3510,9 +3701,37 @@ class OpenAIServingChat(OpenAIServingBase):
         chat_template_kwargs[toggle_param] = enabled
         request.chat_template_kwargs = chat_template_kwargs
 
+    def _effective_dsv4_thinking(self, request: ChatCompletionRequest) -> bool:
+        """Resolve effective DeepSeek-V4/V4.1 thinking state across prompt, grammar,
+        and output parser so JSON structured outputs never leak reasoning into content."""
+        thinking = _resolve_thinking_flag(
+            request,
+            default_thinking=bool(envs.SGLANG_DEFAULT_THINKING.get()),
+        )
+        if not thinking:
+            return False
+        if getattr(request, "task", None) not in (None, "action"):
+            return False
+        if _has_json_response_format(request):
+            # Thinking with json_object/json_schema requires both a reasoning
+            # parser (so ReasonerGrammarBackend defers JSON constraints until
+            # after </think>) and separate_reasoning=True (so reasoning stays in
+            # reasoning_content instead of invalidating JSON in content).
+            if not self.reasoning_parser or not getattr(
+                request, "separate_reasoning", True
+            ):
+                return False
+        return True
+
     def _thinking_requested(self, request: ChatCompletionRequest) -> bool:
-        return (request.chat_template_kwargs or {}).get(
-            "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+        if self.chat_encoding_spec in ("dsv4", "dsv41") or self.reasoning_parser in (
+            "deepseek-v4",
+            "deepseek-v41",
+        ):
+            return self._effective_dsv4_thinking(request)
+        return _resolve_thinking_flag(
+            request,
+            default_thinking=bool(envs.SGLANG_DEFAULT_THINKING.get()),
         )
 
     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
@@ -3522,6 +3741,12 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if not self.reasoning_parser:
             return False
+
+        if self.chat_encoding_spec in ("dsv4", "dsv41") or self.reasoning_parser in (
+            "deepseek-v4",
+            "deepseek-v41",
+        ):
+            return self._effective_dsv4_thinking(request)
 
         if self.reasoning_parser == "iquest_q1":
             return IQuestQ1ReasoningDetector.thinking_enabled(

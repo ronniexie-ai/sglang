@@ -361,6 +361,25 @@ class PDRoutingFields(BaseModel):
     def pd_routing_kwargs(self) -> Dict[str, Any]:
         return {name: getattr(self, name) for name in PDRoutingFields.model_fields}
 
+    def validate_pd_routing_fields(self) -> Optional[str]:
+        """Validate non-negative DP rank hints before scheduling or IPC encoding."""
+        if self.disagg_prefill_dp_rank is not None and (
+            isinstance(self.disagg_prefill_dp_rank, bool)
+            or self.disagg_prefill_dp_rank < 0
+        ):
+            return (
+                "disagg_prefill_dp_rank must be a non-negative integer, got "
+                f"{self.disagg_prefill_dp_rank}."
+            )
+        if self.routed_dp_rank is not None and (
+            isinstance(self.routed_dp_rank, bool) or self.routed_dp_rank < 0
+        ):
+            return (
+                f"routed_dp_rank must be a non-negative integer, got "
+                f"{self.routed_dp_rank}."
+            )
+        return None
+
 
 class CompletionRequest(PDRoutingFields):
     # Ordered by official OpenAI API documentation
@@ -1145,7 +1164,8 @@ class ChatCompletionRequest(PDRoutingFields):
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
-            ctk.setdefault("thinking", thinking)
+            if "thinking_mode" not in ctk:
+                ctk.setdefault("thinking", thinking)
             ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
@@ -1209,9 +1229,14 @@ class ChatCompletionRequest(PDRoutingFields):
             else self.chat_template_kwargs.get("spaces_between_special_tokens", True)
         )
 
+        max_new_tokens = (
+            self.max_completion_tokens
+            if self.max_completion_tokens is not None
+            else self.max_tokens
+        )
         sampling_params = {
             "temperature": get_param("temperature"),
-            "max_new_tokens": self.max_completion_tokens or self.max_tokens,
+            "max_new_tokens": max_new_tokens,
             "min_new_tokens": self.min_tokens,
             "stop": stop,
             "stop_token_ids": self.stop_token_ids,
