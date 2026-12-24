@@ -9,7 +9,26 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import get_jit_cuda_arch, is_arch_support_pdl
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    FastTritonKernelCache,
+    cached_is_arch_support_pdl,
+    cached_validated_env,
+    device_index_of,
+    fast_launch_active,
+    float_spec,
+    int_spec,
+    is_current_stream_capturing,
+    ptr_spec,
+)
 from sglang.kernels.ops.moe import moe_route_radix
+
+_ROUTER_TRITON_FAST_CACHE = FastTritonKernelCache("_router_triton_kernel")
+
+
+def _load_sm120_mtp_router_top22_env() -> bool:
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_OPT_SM120_MTP_ROUTER_TOP22.get())
 
 _SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -410,10 +429,14 @@ def moe_fused_gate(
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
 
-    from sglang.srt.environ import envs
-
+    fast_on = fast_launch_active()
+    sm120_top22_enabled = (
+        cached_validated_env("sm120_mtp_router_top22", _load_sm120_mtp_router_top22_env)
+        if fast_on
+        else _load_sm120_mtp_router_top22_env()
+    )
     if (
-        envs.SGLANG_OPT_SM120_MTP_ROUTER_TOP22.get()
+        sm120_top22_enabled
         and scores.is_cuda
         and torch.cuda.get_device_capability(scores.device) == (12, 0)
         and 2 <= scores.shape[0] <= 16
@@ -498,7 +521,12 @@ def moe_fused_gate(
     # cross-warp reduction cost.
     num_warps = 1 if BLOCK_N <= 512 else 4
     grid = (triton.cdiv(M, BLOCK_M),)
-    use_pdl = is_arch_support_pdl()
+    dev = device_index_of(scores) if fast_on else -1
+    use_pdl = (
+        cached_is_arch_support_pdl(dev, is_arch_support_pdl)
+        if fast_on and dev >= 0
+        else is_arch_support_pdl()
+    )
     if use_pdl and scoring_func_int == 1 and N == 384 and K == 6 and M <= 8:
         # On SM103, early-launching the small DSV4.1 target router increases
         # latency when it overlaps with mHC/shared-expert work. Use ordinary
@@ -509,18 +537,196 @@ def moe_fused_gate(
     # Dynamo cannot analyze the kernel (PDL inline asm), so it writes back every
     # pointer arg; aliasing an output as an unused arg's fallback clobbers it.
     _unused_i32 = _dummy_i32(scores.device)
+    bias_arg = bias if bias is not None else scores
+    packed_arg = packed_out if packed_out is not None else _unused_i32
+    rsf_f = float(routed_scaling_factor)
+    softcap_f = float(moe_softcapping)
+    if fast_on and dev >= 0:
+        rsf_key = float_spec(rsf_f)
+        softcap_key = float_spec(softcap_f)
+        eps_key = float_spec(renormalize_epsilon)
+        if rsf_key is not None and softcap_key is not None and eps_key is not None:
+            has_softcap = bool(moe_softcapping != 0.0)
+            renorm_b = bool(renormalize)
+            apply_scale_b = bool(apply_routed_scaling_factor_on_output)
+            has_bias_b = bias is not None
+            has_token_bias_b = input_ids is not None
+            has_padding_b = num_token_non_padded is not None
+            has_packed_b = packed_out is not None
+            log1p_b = bool(sqrtsoftplus_log1p)
+            s_bias = bias.stride(0) if bias is not None else 0
+            s_bias_alt = bias_alt.stride(0) if bias_alt is not None else 0
+            s_input_ids = input_ids.stride(0) if input_ids is not None else 0
+            s_sm = scores.stride(0)
+            s_sn = scores.stride(1)
+            s_wm = weights.stride(0)
+            s_wk = weights.stride(1)
+            s_im = indices.stride(0)
+            s_ik = indices.stride(1)
+            s_pm = packed_out.stride(0) if packed_out is not None else 0
+            s_pk = packed_out.stride(1) if packed_out is not None else 0
+            params = (
+                scores,
+                bias_arg,
+                bias_alt,
+                input_ids,
+                num_token_non_padded,
+                weights,
+                indices,
+                packed_arg,
+                M,
+                rsf_f,
+                softcap_f,
+                N,
+                K,
+                K_routed,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                num_expert_group,
+                topk_group,
+                experts_per_group,
+                BLOCK_G,
+                scoring_func_int,
+                log1p_b,
+                has_softcap,
+                renorm_b,
+                apply_scale_b,
+                has_bias_b,
+                has_token_bias_b,
+                bias_alt_token_id,
+                has_padding_b,
+                has_packed_b,
+                renormalize_epsilon,
+                use_pdl,
+                s_bias,
+                s_bias_alt,
+                s_input_ids,
+                s_sm,
+                s_sn,
+                s_wm,
+                s_wk,
+                s_im,
+                s_ik,
+                s_pm,
+                s_pk,
+            )
+            key = (
+                dev,
+                ptr_spec(scores, dev),
+                ptr_spec(bias_arg, dev),
+                ptr_spec(bias_alt, dev),
+                ptr_spec(input_ids, dev),
+                ptr_spec(num_token_non_padded, dev),
+                ptr_spec(weights, dev),
+                ptr_spec(indices, dev),
+                ptr_spec(packed_arg, dev),
+                int_spec(M),
+                rsf_key,
+                softcap_key,
+                N,
+                K,
+                K_routed,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                num_expert_group,
+                topk_group,
+                experts_per_group,
+                BLOCK_G,
+                scoring_func_int,
+                log1p_b,
+                has_softcap,
+                renorm_b,
+                apply_scale_b,
+                has_bias_b,
+                has_token_bias_b,
+                bias_alt_token_id,
+                has_padding_b,
+                has_packed_b,
+                eps_key,
+                use_pdl,
+                int_spec(s_bias),
+                int_spec(s_bias_alt),
+                int_spec(s_input_ids),
+                int_spec(s_sm),
+                int_spec(s_sn),
+                int_spec(s_wm),
+                int_spec(s_wk),
+                int_spec(s_im),
+                int_spec(s_ik),
+                int_spec(s_pm),
+                int_spec(s_pk),
+                num_warps,
+                use_pdl,
+            )
+            if _ROUTER_TRITON_FAST_CACHE.try_launch(grid, dev, key, params):
+                return weights, indices
+            capturing = is_current_stream_capturing()
+            compiled = _router_triton_kernel[grid](
+                scores,
+                bias_arg,
+                bias_alt,
+                input_ids,
+                num_token_non_padded,
+                weights,
+                indices,
+                packed_arg,
+                M,
+                rsf_f,
+                softcap_f,
+                N=N,
+                K=K,
+                K_ROUTED=K_routed,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                BLOCK_K=BLOCK_K,
+                N_GROUP=num_expert_group,
+                TOPK_GROUP=topk_group,
+                EXPERTS_PER_GROUP=experts_per_group,
+                BLOCK_G=BLOCK_G,
+                SCORING_FUNC=scoring_func_int,
+                SQRTSOFTPLUS_LOG1P=log1p_b,
+                HAS_SOFTCAP=has_softcap,
+                RENORMALIZE=renorm_b,
+                APPLY_SCALE=apply_scale_b,
+                HAS_BIAS=has_bias_b,
+                HAS_TOKEN_BIAS=has_token_bias_b,
+                BIAS_ALT_TOKEN_ID=bias_alt_token_id,
+                HAS_PADDING=has_padding_b,
+                HAS_PACKED=has_packed_b,
+                RENORMALIZE_EPSILON=renormalize_epsilon,
+                USE_PDL=use_pdl,
+                stride_bias=s_bias,
+                stride_bias_alt=s_bias_alt,
+                stride_input_ids=s_input_ids,
+                stride_sm=s_sm,
+                stride_sn=s_sn,
+                stride_wm=s_wm,
+                stride_wk=s_wk,
+                stride_im=s_im,
+                stride_ik=s_ik,
+                stride_pm=s_pm,
+                stride_pk=s_pk,
+                num_warps=num_warps,
+                **extra,
+            )
+            _ROUTER_TRITON_FAST_CACHE.record(
+                _router_triton_kernel, dev, key, params, compiled, capturing
+            )
+            return weights, indices
     _router_triton_kernel[grid](
         scores,
-        bias if bias is not None else scores,
+        bias_arg,
         bias_alt,
         input_ids,
         num_token_non_padded,
         weights,
         indices,
-        packed_out if packed_out is not None else _unused_i32,
+        packed_arg,
         M,
-        float(routed_scaling_factor),
-        float(moe_softcapping),
+        rsf_f,
+        softcap_f,
         N=N,
         K=K,
         K_ROUTED=K_routed,

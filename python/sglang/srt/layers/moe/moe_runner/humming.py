@@ -1,21 +1,35 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import math
+import os
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 from weakref import WeakValueDictionary
 
 import torch
 
+from sglang.kernels.ops.activation.silu_mul_fp8_row_quant import silu_mul_fp8_row_quant
+from sglang.kernels.ops.dsv4_fast_triton_launch import cached_validated_env
 from sglang.kernels.ops.moe.ep_moe_kernels import (
     moe_permute,
     moe_permute_with_scale,
     moe_unpermute,
 )
-from sglang.kernels.ops.moe.moe_fused_mul_sum import moe_fused_mul_sum
+from sglang.kernels.ops.moe.moe_fused_mul_sum import (
+    moe_fused_mul_sum,
+    moe_fused_mul_sum_scatter,
+)
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
+from sglang.srt.layers.launch_slim import (
+    get_active_launch_slim as _get_active_launch_slim,
+)
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -26,8 +40,27 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_post_permute,
     register_pre_permute,
 )
+from sglang.srt.layers.moe.moe_runner.humming_overlay import installed_overlay_tables
+from sglang.srt.layers.moe.moe_runner.humming_tuned_configs import (
+    lookup_tuned_tables,
+    tuned_layer_key,
+)
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils.custom_op import register_custom_op
+
+_W18_P_MOE_ALIGN_V4C_FNS: Optional[tuple[Any, Any, Any, Any]] = None
+
+
+def _set_w18_p_moe_align_v4c_hooks(
+    fns: Optional[tuple[Any, Any, Any, Any]],
+) -> None:
+    global _W18_P_MOE_ALIGN_V4C_FNS
+    _W18_P_MOE_ALIGN_V4C_FNS = fns
+
+
+_w18_align_mod = sys.modules.get("sglang.kernels.ops.moe.w18_moe_align_v4c")
+if _w18_align_mod is not None and _w18_align_mod.w18_p_moe_align_v4c_enabled():
+    _set_w18_p_moe_align_v4c_hooks(_w18_align_mod.get_w18_p_moe_align_v4c_hooks())
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
@@ -45,9 +78,85 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class HummingDeferredMulSum:
+    """The routed weighted sum an indexed-GEMM run skipped inside
+    humming_deferred_mul_sum_context; mul_sum_kwargs stays None when no run
+    deferred (another runner, gemm type or an empty batch)."""
+
+    def __init__(self) -> None:
+        self.mul_sum_kwargs: Optional[dict[str, Any]] = None
+
+    def finalize_with_shared_add(self, shared: Optional[torch.Tensor]) -> torch.Tensor:
+        """The routed output with ``shared`` added in the same kernel, bitwise
+        the non-deferred output followed by ``routed += shared``."""
+        assert self.mul_sum_kwargs is not None
+        return moe_fused_mul_sum(**self.mul_sum_kwargs, shared=shared)
+
+    def write_rows_with_shared_add(
+        self, rows: slice, *, outputs: torch.Tensor, shared: torch.Tensor
+    ) -> None:
+        """``finalize_with_shared_add(...)[rows]`` written into ``outputs``, with
+        ``shared`` holding only those rows; bitwise the same rows."""
+        assert self.mul_sum_kwargs is not None
+        kwargs = self.mul_sum_kwargs
+        moe_fused_mul_sum(
+            inputs=kwargs["inputs"][rows],
+            topk_weights=kwargs["topk_weights"][rows],
+            topk_ids=kwargs["topk_ids"][rows],
+            is_ep=kwargs["is_ep"],
+            routed_scaling_factor=kwargs["routed_scaling_factor"],
+            outputs=outputs,
+            shared=shared,
+        )
+
+    def write_all_rows_with_shared_add(
+        self, *, rows: int, rank: int, outputs: list, shared: list
+    ) -> None:
+        """write_rows_with_shared_add of every row block p (rows ``[p * rows,
+        (p + 1) * rows)`` into ``outputs[p]`` with ``shared[p]``) in one launch,
+        targets after ``rank`` first; bitwise the same rows."""
+        assert self.mul_sum_kwargs is not None
+        kwargs = self.mul_sum_kwargs
+        moe_fused_mul_sum_scatter(
+            kwargs["inputs"],
+            kwargs["topk_weights"],
+            kwargs["topk_ids"],
+            rows=rows,
+            rank=rank,
+            outputs=outputs,
+            shared=shared,
+            routed_scaling_factor=kwargs["routed_scaling_factor"],
+        )
+
+
+_deferred_mul_sum: contextvars.ContextVar[Optional[HummingDeferredMulSum]] = (
+    contextvars.ContextVar("humming_deferred_mul_sum", default=None)
+)
+
+# Per-execution-lane isolation for deferred async pre-quant readiness events.
+# Prevents overlapping host calls on a reused HummingRunnerCore from clobbering
+# each other's pending event without any locks or host synchronization.
+_pre_quant_async_ctx: contextvars.ContextVar[
+    Optional[tuple[int, list[Optional["HummingAsyncPreQuant"]]]]
+] = contextvars.ContextVar("humming_pre_quant_async", default=None)
+
+
+@contextmanager
+def humming_deferred_mul_sum_context() -> Iterator[HummingDeferredMulSum]:
+    """Indexed-GEMM runs inside return their (unwritten) output buffer and leave
+    the final weighted sum to ``finalize_with_shared_add``."""
+    deferred = HummingDeferredMulSum()
+    token = _deferred_mul_sum.set(deferred)
+    try:
+        yield deferred
+    finally:
+        _deferred_mul_sum.reset(token)
+
+
 try:
     from humming import dtypes
     from humming.config import GemmType as HummingGemmType
+    from humming.config import MmaType
     from humming.layer import HummingMethod
 
     _humming_available = True
@@ -55,7 +164,26 @@ except ModuleNotFoundError:
     _humming_available = False
 
 
+_SLIM_GEMM_TYPE_GEN: int = -1
+_SLIM_GEMM_TYPE_VAL: Optional[HummingGemmType] = None
+
+
 def get_standard_humming_moe_gemm_type() -> HummingGemmType:
+    global _SLIM_GEMM_TYPE_GEN, _SLIM_GEMM_TYPE_VAL
+    snap = _get_active_launch_slim()
+    if snap is not None:
+        if _SLIM_GEMM_TYPE_GEN == snap.generation and _SLIM_GEMM_TYPE_VAL is not None:
+            return _SLIM_GEMM_TYPE_VAL
+        env_gemm_type_str = snap.humming_moe_gemm_type_str
+        gemm_type = (
+            HummingGemmType.GROUPED_CONTIGUOUS
+            if env_gemm_type_str == "grouped"
+            else HummingGemmType.INDEXED
+        )
+        logger.info_once(f"Using {gemm_type.value} gemm for humming moe")
+        _SLIM_GEMM_TYPE_GEN = snap.generation
+        _SLIM_GEMM_TYPE_VAL = gemm_type
+        return gemm_type
     env_gemm_type_str = envs.SGLANG_HUMMING_MOE_GEMM_TYPE.get().lower()
     if env_gemm_type_str == "grouped":
         gemm_type = HummingGemmType.GROUPED_CONTIGUOUS
@@ -67,6 +195,154 @@ def get_standard_humming_moe_gemm_type() -> HummingGemmType:
     logger.info_once(f"Using {gemm_type.value} gemm for humming moe")
 
     return gemm_type
+
+
+def can_humming_quant_input_rows(
+    experts_layer: torch.nn.Module,
+    x: torch.Tensor,
+) -> bool:
+    """Whether ``humming_quant_input_rows`` supports row-local FP8 e4m3 quant of ``x``."""
+    if not _humming_available:
+        return False
+    meta = experts_layer.humming_metas.get("w13")
+    return not (
+        meta is None
+        or meta.a_dtype != dtypes.float8e4m3
+        or meta.as_dtype != dtypes.float32
+        or meta.mma_type == MmaType.MXMMA
+        or x.dtype not in (torch.bfloat16, torch.float16)
+    )
+
+
+def humming_quant_input_rows(
+    experts_layer: torch.nn.Module,
+    x: torch.Tensor,
+    *,
+    quanted_input: Optional[torch.Tensor] = None,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Humming's own w13 input quant of the bf16 rows ``x``: ``(q, scale)``, q fp8
+    e4m3 [rows, K] and scale fp32 [rows, G], or None where that quant is not
+    row-local (not fp8, MXMMA's m-major scales, non-fp32 scales).
+
+    Row-local: quantizing any rows gives exactly those rows of quantizing all of
+    them, so a CP rank may quantize its own rows before the gather (or quantize
+    each landed shard block directly into a pre-allocated ``quanted_input`` slice);
+    the runner takes the gathered pair as ``pre_quant_input`` with the fp8 ``q``
+    as the hidden states, bitwise the bf16-input run."""
+    if not can_humming_quant_input_rows(experts_layer, x):
+        return None
+    q, scale = HummingMethod.may_quant_input(
+        layer=experts_layer,
+        inputs=x.reshape(-1, x.shape[-1]),
+        quanted_input=quanted_input,
+        sublayer_name="w13",
+    )
+    if quanted_input is not None and q.data_ptr() != quanted_input.data_ptr():
+        quanted_input.copy_(q)
+        q = quanted_input
+    return q, scale.reshape(q.shape[0], -1)
+
+
+def can_humming_async_pre_quant_indexed(
+    experts_layer: torch.nn.Module,
+    x: torch.Tensor,
+) -> bool:
+    """Whether Humming's INDEXED GEMM path supports async side-stream FP8 input quant."""
+    if not can_humming_quant_input_rows(experts_layer, x):
+        return False
+    return get_standard_humming_moe_gemm_type() == HummingGemmType.INDEXED
+
+
+class HummingAsyncPreQuant(tuple):
+    """Row-local FP8 ``(q, scale)`` produced on a side stream, with its ready event.
+
+    Behaves as a 3-tuple ``(q, scale, ready)`` (matching ``Mxfp8RoutedInputPreQuant``)
+    and tracks single-shot ``consume_once(stream)`` so ``ready`` is awaited strictly
+    once: after ``moe_align`` / ``count_and_sort`` right before ``w13`` on the
+    INDEXED path (both ``fused_experts_none_to_humming`` and
+    ``pre_permute_standard_to_humming``), at entry on non-indexed paths, or in the
+    outer ``finally`` fallback if a wrapper skips Humming or raises.
+    """
+
+    def __new__(
+        cls,
+        q: torch.Tensor,
+        scale: torch.Tensor,
+        ready: torch.cuda.Event,
+    ) -> HummingAsyncPreQuant:
+        obj = super().__new__(cls, (q, scale, ready))
+        obj._consumed = False
+        return obj
+
+    @property
+    def q(self) -> torch.Tensor:
+        return self[0]
+
+    @property
+    def scale(self) -> torch.Tensor:
+        return self[1]
+
+    @property
+    def ready(self) -> torch.cuda.Event:
+        return self[2]
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
+
+    def consume_once(self, stream: Optional[torch.cuda.Stream] = None) -> bool:
+        """Wait on ``ready`` on ``stream`` (or current stream) at most once."""
+        if self._consumed:
+            return False
+        target = torch.cuda.current_stream() if stream is None else stream
+        target.wait_event(self[2])
+        self._consumed = True
+        return True
+
+
+def _attach_async_pre_quant(
+    dispatch_output: StandardDispatchOutput,
+    running_state: dict,
+) -> dict:
+    """Propagate ``HummingAsyncPreQuant`` into ``running_state`` for both fused and non-fused paths."""
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if isinstance(pre_quant, HummingAsyncPreQuant):
+        running_state["pre_quant_async"] = pre_quant
+    return running_state
+
+
+def _pre_quant_scale(dispatch_output) -> Optional[torch.Tensor]:
+    """The scale of a standard dispatch whose hidden states arrive quantized by
+    humming_quant_input_rows (fp8, with the pair as ``hidden_states_pre_quant``),
+    else None; a bf16 dispatch keeps quantizing inside the runner."""
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if dispatch_output.hidden_states.dtype != torch.float8_e4m3fn or pre_quant is None:
+        return None
+    assert pre_quant[0].shape == dispatch_output.hidden_states.shape
+    return pre_quant[1]
+
+
+def _without_stream_k(configs):
+    """``configs`` ([[lo, hi, cfg], ...]) with every tile config data-parallel.
+
+    Humming's stream-K epilogue adds a tile's K slices into the bf16 output in
+    place and in arrival order, so the result depends on timing and rounds each
+    partial to bf16; on the H20 W4A8 MoE short prompts' first tokens then
+    changed run to run and, without a BOS token, collapsed to unrelated tokens.
+    """
+    return [
+        [lo, hi, {**cfg, "use_stream_k": False} if cfg.get("use_stream_k") else cfg]
+        for lo, hi, cfg in configs
+    ]
+
+
+def _freeze_tuning_value(value: Any) -> Any:
+    """Recursively freeze nested list/dict tuning entries into immutable views."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_tuning_value(v) for v in value)
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_tuning_value(v) for k, v in value.items()})
+    return value
 
 
 @dataclass
@@ -142,6 +418,86 @@ def humming_moe_runner_core_run(
         raise ValueError(f"Unknown gemm type: {gemm_type}")
 
 
+# Generation-scoped slim bindings (strictly None/untouched when slim is OFF)
+_HUMMING_TORCH_DTYPE_MAP = None
+_SLIM_HUMMING_GEN: int = -1
+_MOE_ALIGN_BLOCK_SIZE_FN = None
+_DUAL_ALIGN_FNS = None
+_ACT_AND_MUL_TRITON_FN = None
+_SILU_AND_MUL_FN = None
+_GELU_AND_MUL_FN = None
+
+
+def _sync_slim_humming_gen(gen: int) -> None:
+    global _SLIM_HUMMING_GEN, _MOE_ALIGN_BLOCK_SIZE_FN, _DUAL_ALIGN_FNS
+    global _ACT_AND_MUL_TRITON_FN, _SILU_AND_MUL_FN, _GELU_AND_MUL_FN
+    if _SLIM_HUMMING_GEN != gen:
+        _SLIM_HUMMING_GEN = gen
+        _MOE_ALIGN_BLOCK_SIZE_FN = None
+        _DUAL_ALIGN_FNS = None
+        _ACT_AND_MUL_TRITON_FN = None
+        _SILU_AND_MUL_FN = None
+        _GELU_AND_MUL_FN = None
+
+
+def _get_slim_torch_dtype_map() -> dict:
+    global _HUMMING_TORCH_DTYPE_MAP
+    if _HUMMING_TORCH_DTYPE_MAP is None:
+        _HUMMING_TORCH_DTYPE_MAP = {
+            dtypes.float16: torch.float16,
+            dtypes.bfloat16: torch.bfloat16,
+            dtypes.float8e4m3: torch.float8_e4m3fn,
+            dtypes.int8: torch.int8,
+            dtypes.int4: torch.uint8,
+        }
+    return _HUMMING_TORCH_DTYPE_MAP
+
+
+def _get_moe_align_block_size(gen: int):
+    global _MOE_ALIGN_BLOCK_SIZE_FN
+    _sync_slim_humming_gen(gen)
+    fn = _MOE_ALIGN_BLOCK_SIZE_FN
+    if fn is None:
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        fn = moe_align_block_size
+        _MOE_ALIGN_BLOCK_SIZE_FN = fn
+    return fn
+
+
+def _get_dual_align_fns(gen: int):
+    global _DUAL_ALIGN_FNS
+    _sync_slim_humming_gen(gen)
+    fns = _DUAL_ALIGN_FNS
+    if fns is None:
+        from sglang.kernels.ops.moe.moe_align import (
+            align_block_size_dual,
+            can_use_moe_align_block_size_dual,
+        )
+
+        fns = (align_block_size_dual, can_use_moe_align_block_size_dual)
+        _DUAL_ALIGN_FNS = fns
+    return fns
+
+
+def _h200_moe02_dual_align_enabled_uncached() -> bool:
+    return os.getenv("SGLANG_OPT_H200_MOE02_DUAL_ALIGN", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _h200_moe02_dual_align_enabled() -> bool:
+    snap = _get_active_launch_slim()
+    if snap is not None:
+        return snap.humming_moe02_dual_align
+    return cached_validated_env(
+        "humming_moe02_dual_align", _h200_moe02_dual_align_enabled_uncached
+    )
+
+
 class HummingRunnerCore(MoeRunnerCore):
     runner_cores: WeakValueDictionary = WeakValueDictionary()
 
@@ -155,6 +511,11 @@ class HummingRunnerCore(MoeRunnerCore):
         self.swiglu_limit = config.swiglu_limit
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
+        self._pre_quant_async_direct: Optional[HummingAsyncPreQuant] = None
+        # The DeepSeek-V4.1 SM90 path: H20 tile tables, no stream-K, and the gate/up
+        # activation fused with the per-row FP8 quant of the down-projection input.
+        self._sm90_moe = dsv41_sm90_on("moe")
+        self._sm90_role = dsv41_sm90_role()
         HummingRunnerCore.runner_cores[id(self)] = self
 
     @property
@@ -169,28 +530,58 @@ class HummingRunnerCore(MoeRunnerCore):
             "use_f16_accum": envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             "gemm_type": humming_gemm_type.value,
         }
-        w13_tuning_config = HummingMethod.get_default_tuning_configs(
-            layer=self.layer,
-            use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
-            gemm_type=humming_gemm_type,
-            sublayer_name="w13",
+        tuned_tables = (
+            self._sm90_tuned_tables(humming_gemm_type) if self._sm90_moe else None
         )
-        w2_tuning_config = HummingMethod.get_default_tuning_configs(
-            layer=self.layer,
-            use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
-            gemm_type=humming_gemm_type,
-            sublayer_name="w2",
-        )
+        if tuned_tables is not None:
+            w13_tuning_config, w2_tuning_config = tuned_tables
+        else:
+            w13_tuning_config = HummingMethod.get_default_tuning_configs(
+                layer=self.layer,
+                use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
+                gemm_type=humming_gemm_type,
+                sublayer_name="w13",
+            )
+            w2_tuning_config = HummingMethod.get_default_tuning_configs(
+                layer=self.layer,
+                use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
+                gemm_type=humming_gemm_type,
+                sublayer_name="w2",
+            )
+        if self._sm90_moe:
+            w13_tuning_config = _without_stream_k(w13_tuning_config)
+            w2_tuning_config = _without_stream_k(w2_tuning_config)
+        w13_tuning_config_str = json.dumps(w13_tuning_config)
+        w2_tuning_config_str = json.dumps(w2_tuning_config)
+        if _get_active_launch_slim() is not None:
+            w13_tuning_config = _freeze_tuning_value(w13_tuning_config)
+            w2_tuning_config = _freeze_tuning_value(w2_tuning_config)
         self.humming_gemm_configs[humming_gemm_type.value] = {
             "compute_config": compute_config,
             "w13_tuning_config": w13_tuning_config,
             "w2_tuning_config": w2_tuning_config,
             "compute_config_str": json.dumps(compute_config),
-            "w13_tuning_config_str": json.dumps(w13_tuning_config),
-            "w2_tuning_config_str": json.dumps(w2_tuning_config),
+            "w13_tuning_config_str": w13_tuning_config_str,
+            "w2_tuning_config_str": w2_tuning_config_str,
         }
 
         return self.humming_gemm_configs[humming_gemm_type.value]
+
+    def _sm90_tuned_tables(self, humming_gemm_type: HummingGemmType):
+        # The tables were measured with fp32 accumulation.
+        if envs.SGLANG_HUMMING_USE_F16_ACCUM.get():
+            return None
+        metas = self.layer.humming_metas
+        return lookup_tuned_tables(
+            key=tuned_layer_key(
+                w13_meta=metas["w13"],
+                w2_meta=metas["w2"],
+                gemm_type=humming_gemm_type.value,
+            ),
+            device_name=torch.cuda.get_device_name(),
+            role=self._sm90_role,
+            overlays=installed_overlay_tables(),
+        )
 
     def estimate_local_valid_shape_m(
         self,
@@ -248,13 +639,17 @@ class HummingRunnerCore(MoeRunnerCore):
         a_dtype = self.layer.humming_metas["w13"].a_dtype
         c_dtype = self.layer.humming_metas["w13"].c_dtype
         num_bits = a_dtype.num_bits
-        torch_dtype_map = {
-            dtypes.float16: torch.float16,
-            dtypes.bfloat16: torch.bfloat16,
-            dtypes.float8e4m3: torch.float8_e4m3fn,
-            dtypes.int8: torch.int8,
-            dtypes.int4: torch.uint8,
-        }
+        torch_dtype_map = (
+            _get_slim_torch_dtype_map()
+            if _get_active_launch_slim() is not None
+            else {
+                dtypes.float16: torch.float16,
+                dtypes.bfloat16: torch.bfloat16,
+                dtypes.float8e4m3: torch.float8_e4m3fn,
+                dtypes.int8: torch.int8,
+                dtypes.int4: torch.uint8,
+            }
+        )
 
         buffer_metas = {
             "quanted_gate_up_input": {
@@ -305,18 +700,12 @@ class HummingRunnerCore(MoeRunnerCore):
 
         return buffer_metas, required_buffers
 
-    def _workspace_shapes(
-        self,
-        hidden_states: torch.Tensor,
-        topk_ids: torch.Tensor,
+    @staticmethod
+    def _workspace_shapes_from_metas(
+        buffer_metas: dict[str, dict[str, Any]],
+        required_buffers: list[str],
         gemm_type: HummingGemmType,
     ):
-        buffer_metas, required_buffers = self.get_buffer_metas(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            gemm_type=gemm_type,
-        )
-
         workspace1_nbytes = 0
         workspace2_nbytes = 0
 
@@ -335,6 +724,21 @@ class HummingRunnerCore(MoeRunnerCore):
         output_shape = buffer_metas[output_key]["shape"]
 
         return (workspace1_nbytes // 2,), (workspace2_nbytes // 2,), output_shape
+
+    def _workspace_shapes(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        gemm_type: HummingGemmType,
+    ):
+        buffer_metas, required_buffers = self.get_buffer_metas(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            gemm_type=gemm_type,
+        )
+        return self._workspace_shapes_from_metas(
+            buffer_metas, required_buffers, gemm_type
+        )
 
     def make_workspaces(
         self,
@@ -357,16 +761,33 @@ class HummingRunnerCore(MoeRunnerCore):
         topk_ids: torch.Tensor,
         gemm_type: HummingGemmType,
     ) -> dict[str, torch.Tensor]:
-        workspace1, workspace2, output = self.make_workspaces(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            gemm_type=gemm_type,
-        )
-        buffer_metas, required_buffers = self.get_buffer_metas(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            gemm_type=gemm_type,
-        )
+        if _get_active_launch_slim() is not None:
+            buffer_metas, required_buffers = self.get_buffer_metas(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                gemm_type=gemm_type,
+            )
+            workspace1_shape, workspace2_shape, output_shape = (
+                self._workspace_shapes_from_metas(
+                    buffer_metas, required_buffers, gemm_type
+                )
+            )
+            torch_dtype = self.layer.params_dtype
+            device = hidden_states.device
+            workspace1 = torch.empty(workspace1_shape, dtype=torch_dtype, device=device)
+            workspace2 = torch.empty(workspace2_shape, dtype=torch_dtype, device=device)
+            output = workspace1[: math.prod(output_shape)].view(*output_shape)
+        else:
+            workspace1, workspace2, output = self.make_workspaces(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                gemm_type=gemm_type,
+            )
+            buffer_metas, required_buffers = self.get_buffer_metas(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                gemm_type=gemm_type,
+            )
         buffers = {"output": output}
         for index, name in enumerate(required_buffers[::-1]):
             buffer_meta = buffer_metas[name]
@@ -379,10 +800,45 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        global _ACT_AND_MUL_TRITON_FN, _SILU_AND_MUL_FN, _GELU_AND_MUL_FN
+        snap = _get_active_launch_slim()
+        if snap is None:
+            # P1-5: strict stock E031 import-on-call path when OFF / D1.
+            if self.activation == "silu" and self.swiglu_limit is not None:
+                from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+                    act_and_mul_triton,
+                )
+
+                in_2d = inputs.view(-1, inputs.shape[-1])
+                out_2d = outputs.view(-1, outputs.shape[-1])
+                act_and_mul_triton(
+                    gateup_output=in_2d,
+                    down_input=out_2d,
+                    config={},
+                    activation="silu",
+                    swiglu_limit=float(self.swiglu_limit),
+                )
+                return
+            if self.activation == "silu":
+                from sgl_kernel import silu_and_mul
+
+                silu_and_mul(inputs, outputs)
+            elif self.activation == "gelu":
+                from sgl_kernel import gelu_and_mul
+
+                gelu_and_mul(inputs, outputs)
+            else:
+                raise ValueError(f"Unsupported activation: {self.activation}")
+            return
+        _sync_slim_humming_gen(snap.generation)
         if self.activation == "silu" and self.swiglu_limit is not None:
-            from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
-                act_and_mul_triton,
-            )
+            act_and_mul_triton = _ACT_AND_MUL_TRITON_FN
+            if act_and_mul_triton is None:
+                from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+                    act_and_mul_triton,
+                )
+
+                _ACT_AND_MUL_TRITON_FN = act_and_mul_triton
 
             in_2d = inputs.view(-1, inputs.shape[-1])
             out_2d = outputs.view(-1, outputs.shape[-1])
@@ -395,11 +851,19 @@ class HummingRunnerCore(MoeRunnerCore):
             )
             return
         if self.activation == "silu":
-            from sgl_kernel import silu_and_mul
+            silu_and_mul = _SILU_AND_MUL_FN
+            if silu_and_mul is None:
+                from sgl_kernel import silu_and_mul
+
+                _SILU_AND_MUL_FN = silu_and_mul
 
             silu_and_mul(inputs, outputs)
         elif self.activation == "gelu":
-            from sgl_kernel import gelu_and_mul
+            gelu_and_mul = _GELU_AND_MUL_FN
+            if gelu_and_mul is None:
+                from sgl_kernel import gelu_and_mul
+
+                _GELU_AND_MUL_FN = gelu_and_mul
 
             gelu_and_mul(inputs, outputs)
         else:
@@ -461,6 +925,78 @@ class HummingRunnerCore(MoeRunnerCore):
             sublayer_name="w2",
         )
 
+    def _w2_input(
+        self, buffers: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The W2 input and its scale from the gate/up output (indexed and grouped
+        contiguous runs)."""
+        if self._sm90_moe and self._act_quant_is_fusable():
+            gate_up = buffers["gate_up_output"]
+            # quanted_down_input shares a workspace with gate_up_output, which
+            # the fused kernel is still reading.
+            out = torch.empty(
+                (gate_up.shape[0], gate_up.shape[1] // 2),
+                dtype=torch.float8_e4m3fn,
+                device=gate_up.device,
+            )
+            return silu_mul_fp8_row_quant(
+                gate_up, swiglu_limit=self.swiglu_limit, out=out
+            )
+        self.apply_activation(
+            inputs=buffers["gate_up_output"],
+            outputs=buffers["activation_output"],
+        )
+        return HummingMethod.may_quant_input(
+            layer=self.layer,
+            inputs=buffers["activation_output"],
+            quanted_input=buffers.get("quanted_down_input", None),
+            sublayer_name="w2",
+        )
+
+    def _act_quant_is_fusable(self) -> bool:
+        """Whether apply_activation + the W2 input quant is the Triton SwiGLU
+        and Humming's dynamic per-row float8e4m3 quant (float32 scale) on BF16
+        gate/up output, which silu_mul_fp8_row_quant reproduces bitwise."""
+        w13_meta = self.layer.humming_metas["w13"]
+        w2_meta = self.layer.humming_metas["w2"]
+        return (
+            self.activation == "silu"
+            and self.swiglu_limit is not None
+            and w13_meta.c_dtype == dtypes.bfloat16
+            and w2_meta.a_dtype == dtypes.float8e4m3
+            and not w2_meta.input_scale_group_size
+            and w2_meta.as_dtype == dtypes.float32
+        )
+
+    @property
+    def _pre_quant_async(self) -> Optional[HummingAsyncPreQuant]:
+        ctx_entry = _pre_quant_async_ctx.get()
+        if ctx_entry is not None and ctx_entry[0] == id(self):
+            return ctx_entry[1][0]
+        return self._pre_quant_async_direct
+
+    @_pre_quant_async.setter
+    def _pre_quant_async(self, value: Optional[HummingAsyncPreQuant]) -> None:
+        ctx_entry = _pre_quant_async_ctx.get()
+        if ctx_entry is not None and ctx_entry[0] == id(self):
+            ctx_entry[1][0] = value
+        else:
+            self._pre_quant_async_direct = value
+
+    def _consume_pre_quant_ready(self) -> None:
+        ctx_entry = _pre_quant_async_ctx.get()
+        if ctx_entry is not None and ctx_entry[0] == id(self):
+            slot = ctx_entry[1]
+            pending = slot[0]
+            if pending is not None:
+                slot[0] = None
+                pending.consume_once()
+            return
+        pending = self._pre_quant_async_direct
+        if pending is not None:
+            self._pre_quant_async_direct = None
+            pending.consume_once()
+
     def run(
         self,
         runner_input: HummingRunnerInput,
@@ -468,69 +1004,236 @@ class HummingRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> HummingRunnerOutput:
-        self.layer = quant_info.layer
+        if self.layer is not quant_info.layer:
+            self.layer = quant_info.layer
+        pre_quant_async = running_state.pop("pre_quant_async", None)
         if runner_input.hidden_states.size(0) == 0:
+            if pre_quant_async is not None:
+                pre_quant_async.consume_once()
             return HummingRunnerOutput(
                 hidden_states=torch.empty_like(
                     runner_input.hidden_states, dtype=self.config.params_dtype
                 )
             )
 
+        # Only INDEXED defers the ready wait until after moe_align/sort.
+        # Non-indexed paths (GROUPED_CONTIGUOUS / GROUPED_MASKED) read q/scale
+        # immediately in permute/contiguous, so consume before entering the op.
+        if (
+            pre_quant_async is not None
+            and runner_input.gemm_type != HummingGemmType.INDEXED
+        ):
+            pre_quant_async.consume_once()
+            pre_quant_async = None
+
         # To make it compatible with dynamic shapes in torch.compile,
         # we wrap the main logic inside a torch op.
         # (the moe_block_size selection in indexed gemm would break dynamic shapes).
-        output = humming_moe_runner_core_run(
-            moe_runner_id=id(self),
-            gemm_type=runner_input.gemm_type.value,
-            hidden_states=runner_input.hidden_states,
-            topk_weights=runner_input.topk_weights,
-            topk_ids=runner_input.topk_ids,
-            expected_m=runner_input.expected_m,
-            expert_num_tokens=runner_input.expert_num_tokens,
-            hidden_states_scale=runner_input.hidden_states_scale,
-            apply_routed_scaling_factor=runner_input.apply_routed_scaling_factor,
-        )
+        slot: list[Optional[HummingAsyncPreQuant]] = [pre_quant_async]
+        token = _pre_quant_async_ctx.set((id(self), slot))
+        try:
+            output = humming_moe_runner_core_run(
+                moe_runner_id=id(self),
+                gemm_type=runner_input.gemm_type.value,
+                hidden_states=runner_input.hidden_states,
+                topk_weights=runner_input.topk_weights,
+                topk_ids=runner_input.topk_ids,
+                expected_m=runner_input.expected_m,
+                expert_num_tokens=runner_input.expert_num_tokens,
+                hidden_states_scale=runner_input.hidden_states_scale,
+                apply_routed_scaling_factor=runner_input.apply_routed_scaling_factor,
+            )
+        finally:
+            _pre_quant_async_ctx.reset(token)
+            pending = slot[0]
+            slot[0] = None
+            if pending is not None:
+                if sys.exc_info()[0] is not None:
+                    try:
+                        pending.consume_once()
+                    except Exception:
+                        pass
+                else:
+                    pending.consume_once()
 
         return HummingRunnerOutput(hidden_states=output)
 
     def _prepare_indexed_gemm_kwargs(
         self, topk_ids: torch.Tensor
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+        snap = _get_active_launch_slim()
+        if snap is not None:
+            moe_align_block_size = _get_moe_align_block_size(snap.generation)
+        else:
+            from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
 
         configs = self.get_humming_gemm_configs(HummingGemmType.INDEXED)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
 
-        for min_shape_m, max_shape_m, config in configs["w13_tuning_config"]:
-            if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
-                moe_block_size = config["block_shape"][0]
-                break
-        else:
-            raise ValueError(f"cannot found moe_block_size for shape {valid_shape_m}")
-
-        sorted_ids, expert_ids, num_tokens_padded = moe_align_block_size(
-            topk_ids=topk_ids,
-            block_size=moe_block_size,
-            num_experts=self.num_experts,
-            ignore_invalid_expert=True,
+        # P1-3 / P2-A: bind M -> (w13_block_m, w2_block_m) memo inside the
+        # active indexed config dict ONLY for immutable published tuple tables
+        # paired by (w13_tc, w2_tc, w13_tc_str, w2_tc_str) identity (O(1), 0
+        # table scan on hits). Mutable lists bypass the memo so in-place edits
+        # can never return stale alignments, while replacing config dicts,
+        # tables, or serialized strings drops stale entries and preserves
+        # ValueError.
+        w13_tc = configs["w13_tuning_config"]
+        w2_tc = configs["w2_tuning_config"]
+        w13_tc_str = configs["w13_tuning_config_str"]
+        w2_tc_str = configs["w2_tuning_config_str"]
+        immutable_tables = (
+            snap is not None
+            and isinstance(w13_tc, tuple)
+            and isinstance(w2_tc, tuple)
         )
+        bm_cache = None
+        cached_bm = None
+        if immutable_tables:
+            bm_entry = configs.get("_w17_block_m_cache")
+            if (
+                bm_entry is not None
+                and bm_entry[0] is w13_tc
+                and bm_entry[1] is w2_tc
+                and bm_entry[2] is w13_tc_str
+                and bm_entry[3] is w2_tc_str
+            ):
+                bm_cache = bm_entry[4]
+                cached_bm = bm_cache.get(valid_shape_m)
+        if cached_bm is not None:
+            w13_block_m, w2_block_m = cached_bm
+        else:
 
-        moe_common_kwargs = {
+            def _find_block_m(tuning_config: Any, sublayer_name: str) -> int:
+                for min_shape_m, max_shape_m, config in tuning_config:
+                    if valid_shape_m > min_shape_m and valid_shape_m <= max_shape_m:
+                        return config["block_shape"][0]
+                raise ValueError(
+                    f"cannot found {sublayer_name} moe_block_size for shape {valid_shape_m}"
+                )
+
+            w13_block_m = _find_block_m(w13_tc, "w13")
+            w2_block_m = _find_block_m(w2_tc, "w2")
+            if immutable_tables:
+                if bm_cache is None:
+                    bm_cache = {}
+                    try:
+                        configs["_w17_block_m_cache"] = (
+                            w13_tc,
+                            w2_tc,
+                            w13_tc_str,
+                            w2_tc_str,
+                            bm_cache,
+                        )
+                    except TypeError:
+                        bm_cache = None
+                if bm_cache is not None and len(bm_cache) < 512:
+                    bm_cache[valid_shape_m] = (w13_block_m, w2_block_m)
+
+        use_dual_align = False
+        if w2_block_m != w13_block_m and _h200_moe02_dual_align_enabled():
+            if snap is not None:
+                align_block_size_dual, can_use_moe_align_block_size_dual = (
+                    _get_dual_align_fns(snap.generation)
+                )
+            else:
+                from sglang.kernels.ops.moe.moe_align import (
+                    align_block_size_dual,
+                    can_use_moe_align_block_size_dual,
+                )
+
+            if can_use_moe_align_block_size_dual(
+                topk_ids, self.num_experts, w13_block_m, w2_block_m
+            ):
+                (
+                    (sorted_ids, expert_ids, num_tokens_padded),
+                    (w2_sorted_ids, w2_expert_ids, w2_num_tokens_padded),
+                ) = align_block_size_dual(
+                    topk_ids=topk_ids,
+                    block_size_1=w13_block_m,
+                    block_size_2=w2_block_m,
+                    num_experts=self.num_experts,
+                    ignore_invalid_expert=True,
+                )
+                use_dual_align = True
+
+        w18_fns = _W18_P_MOE_ALIGN_V4C_FNS
+        if not use_dual_align and w18_fns is not None:
+            can_use_w18_dual, run_w18_dual, can_use_w18_single, run_w18_single = w18_fns
+            if w2_block_m != w13_block_m and can_use_w18_dual(
+                topk_ids, self.num_experts, w13_block_m, w2_block_m
+            ):
+                (
+                    (sorted_ids, expert_ids, num_tokens_padded),
+                    (w2_sorted_ids, w2_expert_ids, w2_num_tokens_padded),
+                ) = run_w18_dual(
+                    topk_ids=topk_ids,
+                    block_size_1=w13_block_m,
+                    block_size_2=w2_block_m,
+                    num_experts=self.num_experts,
+                    ignore_invalid_expert=True,
+                )
+                use_dual_align = True
+            elif w2_block_m == w13_block_m and can_use_w18_single(
+                topk_ids, self.num_experts, w13_block_m
+            ):
+                sorted_ids, expert_ids, num_tokens_padded = run_w18_single(
+                    topk_ids=topk_ids,
+                    block_size=w13_block_m,
+                    num_experts=self.num_experts,
+                    ignore_invalid_expert=True,
+                )
+                w2_sorted_ids, w2_expert_ids, w2_num_tokens_padded = (
+                    sorted_ids,
+                    expert_ids,
+                    num_tokens_padded,
+                )
+                use_dual_align = True
+
+        if not use_dual_align:
+            sorted_ids, expert_ids, num_tokens_padded = moe_align_block_size(
+                topk_ids=topk_ids,
+                block_size=w13_block_m,
+                num_experts=self.num_experts,
+                ignore_invalid_expert=True,
+            )
+            if w2_block_m == w13_block_m:
+                w2_sorted_ids, w2_expert_ids, w2_num_tokens_padded = (
+                    sorted_ids,
+                    expert_ids,
+                    num_tokens_padded,
+                )
+            else:
+                # Independent w2 block_m (e.g., H200 prefill w13 BM=128 + w2 BM=64):
+                # both GEMMs scatter/gather by canonical flat index [0, valid_shape_m),
+                # so w2's block_m alignment is mathematically independent and bitwise.
+                w2_sorted_ids, w2_expert_ids, w2_num_tokens_padded = (
+                    moe_align_block_size(
+                        topk_ids=topk_ids,
+                        block_size=w2_block_m,
+                        num_experts=self.num_experts,
+                        ignore_invalid_expert=True,
+                    )
+                )
+
+        top_k = topk_ids.size(1)
+        moe_kwargs1 = {
+            "top_k": top_k,
+            "tuning_config": w13_tc_str,
             "sorted_ids": sorted_ids,
             "expert_ids": expert_ids,
             "num_tokens_padded": num_tokens_padded,
             "compute_config": configs["compute_config_str"],
             "valid_shape_m": valid_shape_m,
         }
-
-        top_k = topk_ids.size(1)
-        moe_kwargs1 = {
-            "top_k": top_k,
-            "tuning_config": configs["w13_tuning_config_str"],
+        moe_kwargs2 = {
+            "top_k": 1,
+            "tuning_config": w2_tc_str,
+            "sorted_ids": w2_sorted_ids,
+            "expert_ids": w2_expert_ids,
+            "num_tokens_padded": w2_num_tokens_padded,
+            "compute_config": configs["compute_config_str"],
+            "valid_shape_m": valid_shape_m,
         }
-        moe_kwargs2 = {"top_k": 1, "tuning_config": configs["w2_tuning_config_str"]}
-        moe_kwargs1.update(moe_common_kwargs)
-        moe_kwargs2.update(moe_common_kwargs)
 
         return moe_kwargs1, moe_kwargs2
 
@@ -543,10 +1246,6 @@ class HummingRunnerCore(MoeRunnerCore):
         apply_routed_scaling_factor: bool = True,
     ):
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
-        if hidden_states_scale is not None:
-            hidden_states_scale = hidden_states_scale.reshape(
-                -1, hidden_states_scale.size(-1)
-            ).contiguous()
         buffers = self.prepare_buffers(
             hidden_states=hidden_states,
             topk_ids=topk_ids,
@@ -554,6 +1253,13 @@ class HummingRunnerCore(MoeRunnerCore):
         )
 
         moe_kwargs1, moe_kwargs2 = self._prepare_indexed_gemm_kwargs(topk_ids)
+
+        self._consume_pre_quant_ready()
+
+        if hidden_states_scale is not None:
+            hidden_states_scale = hidden_states_scale.reshape(
+                -1, hidden_states_scale.size(-1)
+            ).contiguous()
 
         inputs, input_scale = HummingMethod.may_quant_input(
             layer=self.layer,
@@ -572,17 +1278,7 @@ class HummingRunnerCore(MoeRunnerCore):
             **moe_kwargs1,
         )
 
-        self.apply_activation(
-            inputs=buffers["gate_up_output"],
-            outputs=buffers["activation_output"],
-        )
-
-        inputs, input_scale = HummingMethod.may_quant_input(
-            layer=self.layer,
-            inputs=buffers["activation_output"],
-            quanted_input=buffers.get("quanted_down_input", None),
-            sublayer_name="w2",
-        )
+        inputs, input_scale = self._w2_input(buffers)
 
         HummingMethod.forward_layer(
             layer=self.layer,
@@ -596,7 +1292,7 @@ class HummingRunnerCore(MoeRunnerCore):
         routed_scaling_factor = (
             self.config.routed_scaling_factor if apply_routed_scaling_factor else None
         )
-        moe_fused_mul_sum(
+        mul_sum_kwargs = dict(
             inputs=buffers["down_output"].view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
@@ -604,6 +1300,11 @@ class HummingRunnerCore(MoeRunnerCore):
             routed_scaling_factor=routed_scaling_factor,
             outputs=buffers["output"],
         )
+        deferred = _deferred_mul_sum.get()
+        if deferred is not None:
+            deferred.mul_sum_kwargs = mul_sum_kwargs
+        else:
+            moe_fused_mul_sum(**mul_sum_kwargs)
 
         return buffers["output"]
 
@@ -615,6 +1316,7 @@ class HummingRunnerCore(MoeRunnerCore):
         hidden_states_scale: torch.Tensor | None = None,
         apply_routed_scaling_factor: bool = True,
     ):
+        self._consume_pre_quant_ready()
         configs = self.get_humming_gemm_configs(HummingGemmType.GROUPED_CONTIGUOUS)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
 
@@ -670,17 +1372,7 @@ class HummingRunnerCore(MoeRunnerCore):
             sublayer_name="w13",
         )
 
-        self.apply_activation(
-            inputs=buffers["gate_up_output"],
-            outputs=buffers["activation_output"],
-        )
-
-        inputs, input_scale = HummingMethod.may_quant_input(
-            layer=self.layer,
-            inputs=buffers["activation_output"],
-            quanted_input=buffers.get("quanted_down_input", None),
-            sublayer_name="w2",
-        )
+        inputs, input_scale = self._w2_input(buffers)
 
         HummingMethod.forward_layer(
             layer=self.layer,
@@ -717,6 +1409,7 @@ class HummingRunnerCore(MoeRunnerCore):
         expected_m: int,
         hidden_states_scale: torch.Tensor | None = None,
     ):
+        self._consume_pre_quant_ready()
         configs = self.get_humming_gemm_configs(HummingGemmType.GROUPED_MASKED)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids, expected_m)
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
@@ -793,10 +1486,12 @@ def fused_experts_none_to_humming(
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         gemm_type=get_standard_humming_moe_gemm_type(),
+        hidden_states_scale=_pre_quant_scale(dispatch_output),
     )
 
+    running_state = _attach_async_pre_quant(dispatch_output, {})
     runner_core = HummingRunnerCore(runner_config)
-    runner_output = runner_core.run(runner_input, quant_info, {})
+    runner_output = runner_core.run(runner_input, quant_info, running_state)
 
     return StandardCombineInput(hidden_states=runner_output.hidden_states)
 
@@ -937,12 +1632,14 @@ def pre_permute_standard_to_humming(
     topk_output = dispatch_output.topk_output
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
+    _attach_async_pre_quant(dispatch_output, running_state)
 
     return HummingRunnerInput(
         hidden_states=hidden_states,
         topk_weights=topk_weights,
         topk_ids=topk_ids.int(),
         gemm_type=get_standard_humming_moe_gemm_type(),
+        hidden_states_scale=_pre_quant_scale(dispatch_output),
     )
 
 

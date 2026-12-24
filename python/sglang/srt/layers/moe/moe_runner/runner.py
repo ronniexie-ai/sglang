@@ -5,6 +5,11 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels.ops.dsv4_fast_triton_launch import (
+    cached_validated_env,
+    fast_launch_active,
+    register_fast_launch_reset_hook,
+)
 from sglang.srt.layers.moe.moe_runner.base import (
     DispatchMoeRunnerCore,
     FusedOpPool,
@@ -33,6 +38,42 @@ logger = logging.getLogger(__name__)
 _CUSTOM_RUNNER_CORE_FACTORIES: dict[
     str, Callable[[MoeRunnerConfig], DispatchMoeRunnerCore]
 ] = {}
+_HUMMING_FAST_FUSED_DEPS: Optional[tuple] = None
+
+
+def _reset_humming_fast_fused_deps() -> None:
+    global _HUMMING_FAST_FUSED_DEPS
+    _HUMMING_FAST_FUSED_DEPS = None
+
+
+register_fast_launch_reset_hook(_reset_humming_fast_fused_deps)
+
+
+def _get_humming_fast_fused_deps() -> tuple:
+    global _HUMMING_FAST_FUSED_DEPS
+    deps = _HUMMING_FAST_FUSED_DEPS
+    if deps is None:
+        from sglang.srt.layers.moe.moe_runner.humming import (
+            HummingRunnerInput,
+            _attach_async_pre_quant,
+            _pre_quant_scale,
+            fused_experts_none_to_humming,
+            get_standard_humming_moe_gemm_type,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardCombineInput,
+        )
+
+        deps = (
+            fused_experts_none_to_humming,
+            HummingRunnerInput,
+            get_standard_humming_moe_gemm_type,
+            _pre_quant_scale,
+            _attach_async_pre_quant,
+            StandardCombineInput,
+        )
+        _HUMMING_FAST_FUSED_DEPS = deps
+    return deps
 
 
 def register_moe_runner_core(
@@ -94,6 +135,7 @@ class MoeRunner:
             )
 
         self.fused_func = None
+        builtin_humming_core = False
 
         if custom_factory := _CUSTOM_RUNNER_CORE_FACTORIES.get(runner_backend.value):
             self.runner_core = custom_factory(config)
@@ -111,6 +153,7 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner.humming import HummingRunnerCore
 
             self.runner_core = HummingRunnerCore(config)
+            builtin_humming_core = True
         elif runner_backend.is_aiter():
             from sglang.srt.layers.moe.moe_runner.aiter import AiterRunnerCore
 
@@ -192,10 +235,69 @@ class MoeRunner:
             )
             self.fused_func = None
 
+        # Pre-bind the fast Humming fused reuse path ONLY for the built-in
+        # HummingRunnerCore (never custom factories / LoRA / CI-disabled /
+        # EP-sharded configs where num_experts != num_local_experts).
+        self._fast_humming_fused_enabled = False
+        self._fast_humming_deps: Optional[tuple] = None
+        if (
+            builtin_humming_core
+            and not lora_enabled
+            and self.fused_func is not None
+            and self.runner_core is not None
+            and callable(getattr(self.runner_core, "run", None))
+            and config.num_experts is not None
+            and config.num_local_experts is not None
+            and config.num_experts == config.num_local_experts
+        ):
+            deps = _get_humming_fast_fused_deps()
+            runner_cores = getattr(type(self.runner_core), "runner_cores", None)
+            if (
+                self.fused_func is deps[0]
+                and runner_cores is not None
+                and id(self.runner_core) in runner_cores
+            ):
+                self._fast_humming_fused_enabled = True
+                self._fast_humming_deps = deps
+
     def run(
         self, dispatch_output: DispatchOutput, quant_info: MoeQuantInfo, lora_info=None
     ) -> CombineInput:
         if self.fused_func is not None and not self.lora_enabled:
+            if self._fast_humming_fused_enabled and fast_launch_active():
+                (
+                    fused_none_humming,
+                    humming_input_cls,
+                    get_gemm_type_fn,
+                    pre_quant_scale_fn,
+                    attach_async_fn,
+                    combine_input_cls,
+                ) = self._fast_humming_deps
+                core = self.runner_core
+                core_layer = getattr(core, "layer", None)
+                runner_cores = getattr(type(core), "runner_cores", None)
+                if (
+                    self.fused_func is fused_none_humming
+                    and runner_cores is not None
+                    and id(core) in runner_cores
+                    and core_layer is not None
+                    and core_layer is quant_info.layer
+                ):
+                    topk_output = dispatch_output.topk_output
+                    runner_input = humming_input_cls(
+                        hidden_states=dispatch_output.hidden_states,
+                        topk_weights=topk_output.topk_weights,
+                        topk_ids=topk_output.topk_ids,
+                        gemm_type=cached_validated_env(
+                            "humming_standard_moe_gemm_type", get_gemm_type_fn
+                        ),
+                        hidden_states_scale=pre_quant_scale_fn(dispatch_output),
+                    )
+                    running_state = attach_async_fn(dispatch_output, {})
+                    runner_output = core.run(runner_input, quant_info, running_state)
+                    return combine_input_cls(
+                        hidden_states=runner_output.hidden_states
+                    )
             return self.fused_func(dispatch_output, quant_info, self.config)
 
         assert self.runner_core is not None
