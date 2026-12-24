@@ -594,7 +594,7 @@ class AnthropicServing:
                     "equivalent hard-cap knob — the budget is not enforced",
                     anthropic_request.thinking.budget_tokens,
                 )
-            # Claude 4.7's ``adaptive`` is treated identically to ``enabled``
+            # Anthropic API 4.7 ``adaptive`` is treated identically to ``enabled``
             # because the local backend has no auto-throttle equivalent.
             # Anything other than ``disabled`` enables reasoning.
             enabled = anthropic_request.thinking.type != "disabled"
@@ -610,7 +610,7 @@ class AnthropicServing:
                 )
             self.openai_serving_chat.apply_reasoning_enabled(chat_request, enabled)
 
-        # Claude 4.7 ``output_config``: map ``effort`` onto the OpenAI
+        # Anthropic API 4.7 ``output_config``: map ``effort`` onto the OpenAI
         # ``reasoning_effort`` knob. ``xhigh`` collapses to ``max`` because
         # the OpenAI Literal does not include the Anthropic-only ``xhigh``.
         # ``task_budget`` is a soft hint forwarded as a custom param so the

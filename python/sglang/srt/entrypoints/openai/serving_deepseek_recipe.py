@@ -120,7 +120,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                 continue_final = False
         body = {
             "messages": wire_messages,
-            "thinking": thinking,
+            "thinking": bool(thinking),
             "continue_final_message": continue_final,
             "response_format": wire.get("response_format"),
         }
@@ -194,7 +194,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             )
             for call in calls
         ]
-        if finish_reason["type"] == "stop":
+        if finish_reason and finish_reason.get("type") == "stop":
             finish_reason = {**finish_reason, "type": "tool_calls", "matched": None}
         return delta.reasoning or None, delta.content, tool_calls, finish_reason
 
@@ -333,7 +333,7 @@ class DeepSeekRecipeChatEncodingAdapter:
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(
-                thinking=self._hooks.thinking_requested(request),
+                thinking=bool(self._hooks.thinking_requested(request)),
                 task=request.task,
                 continued=continued,
             ),

@@ -49,8 +49,15 @@ def whole_tool_calls(delta: RecipeOutputDelta) -> list[RecipeToolCall]:
     calls: dict[int, list[str]] = {}
     for piece in delta.tool_calls:
         if piece.name is not None:
-            calls[piece.index] = [piece.name, piece.arguments]
-        else:
+            if piece.name:
+                entry = calls.get(piece.index)
+                if entry is None:
+                    calls[piece.index] = [piece.name, piece.arguments]
+                else:
+                    entry[0] = piece.name
+                    if piece.arguments:
+                        entry[1] += piece.arguments
+        elif piece.index in calls and piece.arguments:
             calls[piece.index][1] += piece.arguments
     return [
         RecipeToolCall(index=index, name=name, arguments=arguments)
@@ -160,14 +167,18 @@ class DeepSeekRecipeOutputParser:
             reason = {
                 "stop": self._recipe.InferenceFinishReason.Stop,
                 "length": self._recipe.InferenceFinishReason.Length,
-            }.get(finish_reason["type"])
+            }.get(finish_reason.get("type"))
             if reason is None:  # abort: flush the parse without a backend finish
                 chunks += self._processor.finish()
             else:
                 chunks += self._processor.push(
                     self._recipe.InferenceChunk.finish(reason)
                 )
-        return self._deltas(chunks)
+        delta = self._deltas(chunks)
+        if self._hold_reasoning and self._held_reasoning:
+            held, self._held_reasoning = self._held_reasoning, ""
+            delta = RecipeOutputDelta(reasoning=held).merge(delta)
+        return delta
 
     def _cut_at_stop_string(
         self, token_ids: list[int], stop: str, *, keep_stop: bool
@@ -196,16 +207,17 @@ class DeepSeekRecipeOutputParser:
         delta = RecipeOutputDelta()
         for chunk in chunks:
             choice = json.loads(chunk.to_json())["choices"][0]
-            piece = choice["delta"]
-            if piece.get("role"):  # the handler emits its own role chunk
-                continue
+            piece = choice.get("delta") or {}
+            # The serving handler emits its own role chunk, so ignore piece["role"]
+            # without discarding reasoning, content, tool calls, or finish_reason
+            # carried in the same chunk (e.g., single-batch finish outputs).
             reasoning = piece.get("reasoning_content") or ""
             content = piece.get("content") or ""
             tool_calls = tuple(
                 RecipeToolCallDelta(
-                    index=call["index"],
-                    arguments=call["function"]["arguments"],
-                    name=call["function"].get("name"),
+                    index=call.get("index", 0),
+                    arguments=(call.get("function") or {}).get("arguments") or "",
+                    name=(call.get("function") or {}).get("name"),
                 )
                 for call in piece.get("tool_calls") or ()
             )
@@ -214,13 +226,14 @@ class DeepSeekRecipeOutputParser:
             if self._hold_reasoning:
                 self._held_reasoning += reasoning
                 reasoning = ""
-                if content or tool_calls or choice["finish_reason"]:
+                if content or tool_calls or choice.get("finish_reason"):
                     reasoning, self._held_reasoning = self._held_reasoning, ""
-            delta = delta.merge(
-                RecipeOutputDelta(
-                    reasoning=reasoning, content=content, tool_calls=tool_calls
+            if reasoning or content or tool_calls:
+                delta = delta.merge(
+                    RecipeOutputDelta(
+                        reasoning=reasoning, content=content, tool_calls=tool_calls
+                    )
                 )
-            )
         return delta
 
 
